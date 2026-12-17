@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Arch package of DriveSanitizer built from this source tree:  cd drivesanitizer/packaging && makepkg -si
 pkgname=drivesanitizer
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="GTK 4 secure erase for NVMe, SATA, SAS and USB drives with verification and source-disk protection"
 arch=('any')

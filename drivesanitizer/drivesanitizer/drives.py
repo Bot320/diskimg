@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Dict, List, Optional
+import re
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from . import probe, protect
 from .model import Drive, PartInfo
@@ -87,7 +88,15 @@ def list_disks(runner: Runner) -> List[Drive]:
     return drives
 
 
-def discover(env: Optional[Env] = None, runner: Optional[Runner] = None) -> List[Drive]:
+def discover(env: Optional[Env] = None, runner: Optional[Runner] = None,
+             probe_only: Optional[Iterable[str]] = None) -> List[Drive]:
+    """All whole disks with protection, usage and erase methods filled in.
+
+    ``probe_only``: device paths that may be sent probe commands (hdparm -I, nvme id-ctrl, ...).
+    Every disk is still listed and run through the protection check; disks outside the set simply
+    get no methods. An erase job uses this so that it never sends IDENTIFY to a drive another job is
+    erasing at that moment (that command could block until the other erase has finished).
+    """
     runner = runner or (env.runner if env else Runner())
     env = env or Env(runner=runner)
     drives = list_disks(runner)
@@ -105,8 +114,10 @@ def discover(env: Optional[Env] = None, runner: Optional[Runner] = None) -> List
 
     protect.compute(env, drives)
     by_path = {d.path: d for d in drives}
+    allowed = None if probe_only is None else set(probe_only)
     for d in drives:
-        probe.probe(d, runner)
+        if allowed is None or d.path in allowed:
+            probe.probe(d, runner)
     for d in drives:
         probe.finalize(d, by_path)
     return sorted(drives, key=lambda d: (d.protected != [], d.path))
@@ -114,3 +125,44 @@ def discover(env: Optional[Env] = None, runner: Optional[Runner] = None) -> List
 
 def find(drives: List[Drive], path: str) -> Optional[Drive]:
     return next((d for d in drives if d.path == path), None)
+
+
+# -- grouping for the drive list -----------------------------------------------
+# Fixed order top to bottom; "Other" (SAS/SCSI, virtio, ...) sits between SATA and USB.
+GROUPS = [("nvme", "NVMe"), ("sata", "SATA"), ("other", "Other"), ("usb", "USB")]
+
+
+def group_of(d: Drive) -> str:
+    return d.transport if d.transport in ("nvme", "sata", "usb") else "other"
+
+
+def natural_key(s: str) -> List[object]:
+    """'nvme2n1' < 'nvme10n1', 'sda' < 'sdb' < 'sdaa'."""
+    parts = re.split(r"(\d+)", s)
+    key: List[object] = []
+    for p in parts:
+        if p.isdigit():
+            key.append((1, int(p), ""))
+        elif p:
+            key.append((0, 0, p))
+    return key
+
+
+def _path_key(d: Drive) -> list:
+    name = os.path.basename(d.path or d.kname)
+    m = re.match(r"^(sd|vd|hd|xvd)([a-z]+)$", name)
+    if m:          # sdz before sdaa, as the kernel hands them out
+        return [(0, 0, m.group(1)), (1, len(m.group(2)), m.group(2))]
+    return natural_key(name)
+
+
+def grouped(drives: List[Drive]) -> List[Tuple[str, str, List[Drive]]]:
+    """[(group id, header text, drives)] in display order; empty groups are left out.
+    Within a group: by device path in natural order, protected drives last."""
+    out = []
+    for gid, title in GROUPS:
+        members = [d for d in drives if group_of(d) == gid]
+        if members:
+            members.sort(key=lambda d: (bool(d.protected), _path_key(d)))
+            out.append((gid, title, members))
+    return out

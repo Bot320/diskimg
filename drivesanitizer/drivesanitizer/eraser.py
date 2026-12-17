@@ -23,6 +23,13 @@ STAGES = [("prepare", "Safety checks"), ("snapshot", "Record fingerprint"), ("er
 
 ProgressFn = Callable[[str, Optional[float], str], None]   # (stage, fraction|None, message)
 
+# Several jobs may run at the same time (batch erase). Their "prepare" stage (fresh discovery,
+# protection re-check, umount / swapoff / dmsetup remove / mdadm --stop) is serialized through this
+# lock: the second job then sees the system *after* the first one released shared mounts, dm and md
+# devices, instead of racing it (e.g. stopping an array that is already being stopped).
+PREPARE_LOCK = threading.Lock()
+_REPORT_NAME_LOCK = threading.Lock()
+
 
 class EraseError(Exception):
     pass
@@ -100,8 +107,16 @@ class Job:
 
     # -- main flow -------------------------------------------------------
     def run(self) -> dict:
-        self.stage("prepare", None, "Re-checking that this drive is safe to erase...")
-        self.prepare()
+        self.started = datetime.now(timezone.utc)      # a queued batch job may start much later
+        if not PREPARE_LOCK.acquire(blocking=False):
+            self.stage("prepare", None, "Waiting for another drive's safety checks to finish...")
+            PREPARE_LOCK.acquire()
+        try:
+            self.check_cancel()           # cancelled while waiting: release nothing, touch nothing
+            self.stage("prepare", None, "Re-checking that this drive is safe to erase...")
+            self.prepare()
+        finally:
+            PREPARE_LOCK.release()
         fps: Dict[str, verify.Fingerprint] = {}
         if self.options.verify:
             self.stage("snapshot", None, "Recording what is on the drive before the erase...")
@@ -129,7 +144,10 @@ class Job:
 
     # -- 1. prepare ------------------------------------------------------
     def _fresh(self) -> Dict[str, Drive]:
-        fresh = drives_mod.discover(self.env, self.runner)
+        # Every disk is listed and protection-checked as before; only the drives this command
+        # touches are probed, so no IDENTIFY / id-ctrl goes to a drive another job is erasing.
+        fresh = drives_mod.discover(self.env, self.runner,
+                                    probe_only=set(self.method.affects) | {self.drive.path})
         return {d.path: d for d in fresh}
 
     def prepare(self) -> None:
@@ -147,7 +165,9 @@ class Job:
             if cur.sanitize_in_progress:
                 raise EraseError(f"{path} is already running a sanitize operation. Wait for it to finish.")
             affected.append(cur)
-        me = by_path[self.drive.path]
+        me = by_path.get(self.drive.path)
+        if me is None:
+            raise EraseError(f"{self.drive.path} is no longer present. Aborting before anything was changed.")
         if (me.serial, me.size, me.model) != (self.drive.serial, self.drive.size, self.drive.model):
             raise EraseError("The drive at this path is no longer the one you selected "
                              "(model/serial/size changed). Aborting; please refresh and select again.")
@@ -450,25 +470,58 @@ class Job:
         }
 
     def _report_dirs(self) -> List[str]:
-        c = [self.report_dir] if self.report_dir else []
-        c += [os.environ.get("DRIVESANITIZER_REPORT_DIR", ""), "/var/log/drivesanitizer",
-              os.path.expanduser("~/drivesanitizer-reports"), tempfile.gettempdir()]
-        return [x for x in c if x]
+        return report_dirs(self.report_dir)
+
+    def report_name(self) -> str:
+        # Device name *and* serial: USB bridges often report identical (or no) serials.
+        parts = [self.started.strftime('%Y%m%dT%H%M%SZ'), self.drive.kname or "drive"]
+        if self.drive.serial:
+            parts.append(self.drive.serial)
+        return _safe_name("_".join(parts))
 
     def write_report(self, rep: dict) -> str:
-        name = f"{self.started.strftime('%Y%m%dT%H%M%SZ')}_{(self.drive.serial or self.drive.kname).replace('/', '_')}"
-        for d in self._report_dirs():
-            try:
-                os.makedirs(d, exist_ok=True)
-                base = os.path.join(d, name)
-                with open(base + ".json", "w") as f:
-                    json.dump(rep, f, indent=2)
-                with open(base + ".txt", "w") as f:
-                    f.write(render_text_report(rep))
-                return base + ".txt"
-            except OSError:
-                continue
-        return ""
+        return save_report(self.report_name(), rep, render_text_report(rep), self.report_dir)
+
+
+# -- report files (shared by single jobs and batch summaries) -----------------
+def report_dirs(report_dir: Optional[str] = None) -> List[str]:
+    """Where reports go, in order of preference; the first writable one wins."""
+    c = [report_dir] if report_dir else []
+    c += [os.environ.get("DRIVESANITIZER_REPORT_DIR", ""), "/var/log/drivesanitizer",
+          os.path.expanduser("~/drivesanitizer-reports"), tempfile.gettempdir()]
+    return [x for x in c if x]
+
+
+def _safe_name(s: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_.+" else "_" for ch in s).strip(".") or "report"
+
+
+def save_report(name: str, rep: dict, text: str, report_dir: Optional[str] = None) -> str:
+    """Write ``<name>.txt`` and ``<name>.json``; never overwrites an existing report
+    (a clash, e.g. two jobs in the same second with the same serial, gets ``-2``, ``-3``...).
+    Returns the path of the .txt file, or "" if no directory was writable."""
+    for d in report_dirs(report_dir):
+        try:
+            os.makedirs(d, exist_ok=True)
+            with _REPORT_NAME_LOCK:
+                i = 1
+                while True:
+                    base = os.path.join(d, name if i == 1 else f"{name}-{i}")
+                    if not os.path.exists(base + ".json"):
+                        try:
+                            fd = os.open(base + ".txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                            break
+                        except FileExistsError:
+                            pass
+                    i += 1
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            with open(base + ".json", "w") as f:
+                json.dump(rep, f, indent=2, default=str)
+            return base + ".txt"
+        except OSError:
+            continue
+    return ""
 
 
 def render_text_report(rep: dict) -> str:

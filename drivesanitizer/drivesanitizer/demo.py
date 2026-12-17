@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from typing import Tuple
 
@@ -166,6 +167,37 @@ def build() -> Tuple[Env, MockRunner, str]:
     return env, r, tmp
 
 
+_WIPE_LOCK = threading.Lock()
+
+
+def pretend_wiped(env: Env, runner: MockRunner, path: str) -> None:
+    """Make the FAKE machine look as if ``path`` had been erased: drop its partitions from the canned
+    lsblk output and its mounts from the fake mountinfo. Only the demo's temp dir and in-memory mock
+    are changed (the module-level LSBLK stays as it is)."""
+    with _WIPE_LOCK:
+        for i, (prefix, res) in enumerate(runner.table):
+            if prefix == "lsblk" and not callable(res):
+                data = json.loads(res.out)
+                parts = []
+                for dev in data.get("blockdevices", []):
+                    if dev.get("path") == path:
+                        parts = [c.get("path") for c in dev.get("children") or []]
+                        dev["children"] = []
+                        dev["fstype"] = dev["label"] = None
+                runner.table[i] = (prefix, CmdResult([], res.rc, json.dumps(data), res.err))
+                break
+        else:
+            return
+        mi = env.p("proc/self/mountinfo")
+        try:
+            with open(mi) as f:
+                lines = f.readlines()
+            with open(mi, "w") as f:
+                f.writelines(ln for ln in lines if not any(f" {p} " in ln for p in parts if p))
+        except OSError:
+            pass
+
+
 class DemoJob(Job):
     """Walks through the real stages with sleeps; touches nothing, verifies nothing."""
 
@@ -184,6 +216,8 @@ class DemoJob(Job):
             time.sleep(0.15)
         self.evidence_ok = True
         self.evidence_text = "DEMO: no drive was contacted."
+        if isinstance(self.runner, MockRunner):      # the fake drive now looks empty
+            pretend_wiped(self.env, self.runner, self.drive.path)
 
     def settle(self) -> None:
         time.sleep(0.5)
