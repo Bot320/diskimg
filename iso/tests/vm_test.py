@@ -6,6 +6,8 @@
 
 TEST: shrink   restore onto a smaller disk (shrink_inner.py)
       browse   copy files out of opened backups as a normal user (browse_inner.py)
+      sanitizer  DriveSanitizer on the real ISO: list, protected drive refused, verified overwrite
+               (sanitizer_inner.py)
       desktop  NAS shares in the file manager, GNOME file chooser (desktop_inner.py; needs internet
                in the VM for samba and grim)
 Boots the ISO with a work disk (this repository's diskimg code + the test script) and the test's
@@ -23,6 +25,7 @@ REPO = HERE.parent.parent
 VM = [sys.executable, "-I", str(HERE / "vm.py")]
 TESTS = {"shrink": ("shrink_inner.py", {"src.img": 640, "tgt.img": 560}),
          "browse": ("browse_inner.py", {"src.img": 640}),
+         "sanitizer": ("sanitizer_inner.py", {"src.img": 64}),
          "desktop": ("desktop_inner.py", {"src.img": 64})}
 
 
