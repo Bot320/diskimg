@@ -8,7 +8,7 @@
 # Runs as a normal user (archiso then works in a user namespace; your user needs sub-UID/GID
 # ranges in /etc/subuid and /etc/subgid, which Arch creates for new users) or as root.
 #
-# Contents: diskimg (built from this source tree) and BootRepair. BootRepair is taken from
+# Contents: diskimg and DriveSanitizer (both built from this source tree) and BootRepair. BootRepair is taken from
 # $BOOTREPAIR_PKG, else the newest bootrepair-*.pkg.tar.zst in ~/bootrepair. Without it the ISO
 # is built without BootRepair.
 # Work files go to $WORK_DIR (default ~/.cache/diskimg-iso, needs about 8 GB, not on tmpfs).
@@ -48,12 +48,16 @@ mkdir -p "$out" "$work"
 fstype=$(findmnt -n -o FSTYPE -T "$work" || true)
 [ "$fstype" != tmpfs ] || warn "$work is on tmpfs: the build needs several GB of RAM there"
 in_ns rm -rf -- "$work/build" "$work/profile"
-rm -rf -- "$work/repo" "$work/makepkg"
+rm -rf -- "$work/repo" "$work/makepkg" "$work/makepkg-ds"
 mkdir -p "$work/repo"
 
 say "Building the diskimg package"
 as_user env PKGDEST="$work/repo" BUILDDIR="$work/makepkg" bash -c 'cd "$1" && makepkg -fd --noconfirm >/dev/null' \
     _ "$repo/packaging" || die "makepkg failed for diskimg"
+
+say "Building the DriveSanitizer package"
+as_user env PKGDEST="$work/repo" BUILDDIR="$work/makepkg-ds" bash -c 'cd "$1" && makepkg -fd --noconfirm >/dev/null' \
+    _ "$repo/drivesanitizer/packaging" || die "makepkg failed for drivesanitizer"
 
 br="${BOOTREPAIR_PKG:-}"
 if [ -z "$br" ]; then
@@ -72,7 +76,7 @@ say "Creating the local package repository"
 repo-add -q "$work/repo/rescue-local.db.tar.gz" "$work"/repo/*.pkg.tar.zst
 cat >> "$work/profile/pacman.conf" <<EOF
 
-# packages built for this ISO (diskimg, BootRepair)
+# packages built for this ISO (diskimg, DriveSanitizer, BootRepair)
 [rescue-local]
 SigLevel = Optional TrustAll
 Server = file://$work/repo

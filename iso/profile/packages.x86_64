@@ -75,6 +75,9 @@ gtk4
 libadwaita
 # --- BootRepair
 bootrepair
+# --- DriveSanitizer (secure erase; sg3_utils for SAS / USB SCSI SANITIZE)
+drivesanitizer
+sg3_utils
 # --- graphical kiosk session
 cage
 # GNOME's file chooser (Nautilus) for "Open"/"Save" dialogs instead of GTK's plain one

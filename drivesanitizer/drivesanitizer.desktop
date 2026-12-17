@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DriveSanitizer
+Comment=Securely erase and verify SSDs and hard disks
+# Adjust the path to wherever you install the folder (see README). No shell expansion happens in Exec=.
+Exec=pkexec /opt/drivesanitizer/bin/drivesanitizer
+Terminal=false
+Categories=System;Utility;

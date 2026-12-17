@@ -64,7 +64,7 @@ plus `SHA256SUMS`.
 ## Rescue USB (bootable ISO)
 
 `iso/` builds a bootable rescue stick (UEFI and BIOS). It starts straight into a full-screen start
-menu with **diskimg**, **BootRepair** (Windows boot repair), **GParted**, a file manager and a
+menu with **diskimg**, **BootRepair** (Windows boot repair), **DriveSanitizer** (secure erase), **GParted**, a file manager and a
 terminal, plus Wi-Fi, keyboard layout (German by default) and power buttons. Nothing is installed
 on the computer; everything runs from the stick and RAM.
 
@@ -75,6 +75,11 @@ iso/build.sh                # as a normal user; result in iso/out/
 
 Write the ISO to a stick with `dd`, or copy it onto a Ventoy stick. Secure Boot must be switched
 off. Boot menu: German or English keyboard, "copy to RAM" (the stick can be removed), and text mode.
+
+DriveSanitizer (`drivesanitizer/`, see its [README](drivesanitizer/README.md)) erases NVMe, SATA, SAS and USB
+drives with the drive's own sanitize / secure-erase command, verifies the result, and refuses to touch the
+stick the ISO booted from (also with `copytoram`, via the `archisosearchuuid=` boot parameter). It is built as
+its own package (`drivesanitizer/packaging/PKGBUILD`) and is only available in the graphical start menu.
 
 ## How it is built
 

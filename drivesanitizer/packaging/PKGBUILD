@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Arch package of DriveSanitizer built from this source tree:  cd drivesanitizer/packaging && makepkg -si
+pkgname=drivesanitizer
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="GTK 4 secure erase for NVMe, SATA, SAS and USB drives with verification and source-disk protection"
+arch=('any')
+url="https://github.com/Bot320/diskimg"
+license=('GPL-3.0-only')
+depends=('python' 'python-gobject' 'gtk4' 'nvme-cli' 'hdparm' 'sg3_utils' 'util-linux' 'lvm2' 'mdadm')
+
+pkgver() {
+  python -I -c 'import re,sys; print(re.search(r"^__version__ = \"([^\"]+)\"", open(sys.argv[1]).read(), re.M)[1])' \
+    "$startdir/../drivesanitizer/__init__.py"
+}
+
+package() {
+  local src="$startdir/.." dest="$pkgdir/usr/lib/drivesanitizer"
+  install -d "$dest"
+  cp -r --no-preserve=ownership "$src/drivesanitizer" "$src/bin" "$dest/"
+  find "$dest" -name __pycache__ -prune -exec rm -rf {} +
+  find "$dest" -type f -name '*.py' -exec chmod 644 {} +
+  chmod 755 "$dest/bin/drivesanitizer"
+  install -d "$pkgdir/usr/bin"
+  ln -s /usr/lib/drivesanitizer/bin/drivesanitizer "$pkgdir/usr/bin/drivesanitizer"
+  sed 's|^Exec=.*|Exec=pkexec /usr/bin/drivesanitizer|; /^# Adjust the path/d' "$src/drivesanitizer.desktop" \
+    | install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/drivesanitizer.desktop"
+  install -Dm644 "$src/README.md" "$pkgdir/usr/share/doc/drivesanitizer/README.md"
+  install -Dm644 "$startdir/../../LICENSE" "$pkgdir/usr/share/licenses/drivesanitizer/LICENSE"
+  python -m compileall -q -d /usr/lib/drivesanitizer/drivesanitizer "$dest/drivesanitizer"
+}
