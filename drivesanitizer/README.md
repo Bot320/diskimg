@@ -14,7 +14,7 @@ The launcher puts its own folder on `sys.path`, so it works from any directory a
 
 ```
 sudo /opt/drivesanitizer/bin/drivesanitizer                 # GUI (needs root; a live ISO is usually root already)
-/opt/drivesanitizer/bin/drivesanitizer --demo               # GUI with 5 FAKE drives, touches nothing
+/opt/drivesanitizer/bin/drivesanitizer --demo               # GUI with 6 FAKE drives, touches nothing
 sudo /opt/drivesanitizer/bin/drivesanitizer --dry-run       # real drives inspected, destructive commands only logged
 sudo /opt/drivesanitizer/bin/drivesanitizer --list [--json] # headless: what was detected / what would be chosen
 ```
@@ -29,6 +29,8 @@ pass `--report-dir /path/on/persistent/storage` (or set `DRIVESANITIZER_REPORT_D
 | Debian/Ubuntu | Arch |
 |---|---|
 | `python3 python3-gi gir1.2-gtk-4.0` | `python python-gobject gtk4` |
+| `python3-cairo` (certificates) | `python-cairo` (certificates; NOT pulled in by python-gobject) |
+| optional for custom certificate backgrounds: `gir1.2-rsvg-2.0`, `gir1.2-poppler-0.18` | `librsvg`, `poppler-glib` |
 | `nvme-cli hdparm sg3-utils` | `nvme-cli hdparm sg3_utils` |
 | `util-linux` (lsblk, blockdev, wipefs, rtcwake, umount) `dmsetup mdadm` | same |
 
@@ -75,6 +77,10 @@ the single **Erase drive...** button, and the batch mode:
   is erasing. Namespaces of the same NVMe controller never run at the same time.
 * **One drive at a time**: same, strictly sequential, in list order.
 
+Both rules also hold *between* batches: the safety-check lock and the NVMe controller locks are global,
+and every drive a running or queued job will erase (including devices its command also erases and
+drives it covers) is registered as *in use* for the whole session.
+
 **Erase N selected drives...** opens a confirmation with a table of every drive (name, serial, size,
 device, method, expected time), the usual warnings and things that will be released, a red box for
 every device that is erased *in addition* to what you ticked, and, for two or more drives, a field
@@ -89,14 +95,33 @@ planned in list order and the first drive wins:
   the same device) is **not erased** in this batch and the confirmation says so in red;
 * a device erased by a command but not ticked is listed in the red box (and in the batch report).
 
-The progress page has one card per drive (method on the right of the title, step, progress, message,
-its own *Cancel*), an "x of N finished" counter and **Cancel all**. A hardware erase that is already
-running inside a drive cannot be interrupted: *Cancel all* stops everything else, queued drives never
-start, and the page says which drives keep running. One failing drive never stops the others. The window
-cannot be closed, and Refresh / Unfreeze are disabled, while any job runs.
+## Jobs view and the Erase menu (several batches at once)
 
-The result page shows a summary (e.g. "3 of 4 verified, 1 failed") and one expandable row per drive,
-failures first, with the same details as a single erase.
+A running erase never blocks the rest of the app. Every confirmed erase (single drive, ticked drives or
+"all ready drives") becomes a new batch that runs next to the ones already running.
+
+* **Drives / Jobs** switcher in the title bar; the Jobs tab shows how many jobs are running
+  ("Jobs (2 running)"). The drive list stays usable and keeps refreshing every 5 s while jobs run.
+* **Erase** menu (title bar): *Erase N selected drives...*, *Erase all ready drives...*, *Select all
+  ready*, *Select none*, *Show jobs*. The per-group *Select ready* buttons, the bottom bar and the single
+  *Erase drive...* button work as before.
+* A drive that is part of a running or queued job shows **ERASING** / **QUEUED**, cannot be ticked and
+  cannot be started again. If you pick it anyway (e.g. with *Erase all ready drives*), the confirmation
+  lists it under "Not available: already being erased by another job" and leaves it out; a batch that
+  still collides at start time (race) is refused as a whole and nothing is started.
+* The list refresh never sends a command to a drive a job is erasing: those drives are not probed and
+  keep their last known entry. The refresh also never runs at the same time as a job's safety-check
+  stage (unmount / mdadm --stop / dmsetup remove can fail with "device busy" if another program opens
+  the device at that moment).
+* Jobs page: one section per batch (newest first) with one card per drive: title, method on the right,
+  current step, progress, message, *Cancel this drive*, and *Cancel all* per batch. A hardware erase
+  that is already running inside a drive cannot be interrupted: *Cancel all* stops everything else,
+  queued drives never start, and the page says which drives keep running. One failing drive never stops
+  the others. Finished cards keep their result (expandable details, report path) until you press
+  **Clear finished**; a finished batch shows its summary (e.g. "3 of 4 verified, 1 failed") and the batch
+  report path.
+* Only things that really conflict are blocked while any job runs: closing the window, and *Unfreeze*
+  (it suspends the PC).
 
 **Erased earlier in this session.** Drives that were erased successfully while the app is running get
 a green *ERASED hh:mm* chip (grey *ERASED, NOT VERIFIED* when read-back verification was skipped), an
@@ -108,6 +133,45 @@ soon as the drive shows a partition or filesystem again or its model/size change
 erase of it fails. Dry runs are never recorded; demo runs are, marked "DEMO". Failed, inconclusive and
 cancelled jobs are never recorded; a drive that another drive's command erased counts with its own
 verdict.
+
+## Erase certificate (PDF)
+
+Each successfully erased drive can get a printable A4 certificate: **Save certificate...** on its card,
+or **Save all certificates...** for a batch (one PDF + JSON per drive and one combined PDF). Only
+*proven-empty*, *verified* and *unverified* ("completed, not verified") results get one; failed,
+inconclusive and cancelled runs never do. Demo and dry-run results get a certificate with a large
+"DEMO / DRY RUN - NOT A VALID CERTIFICATE" watermark on every page.
+
+**Contents:** certificate ID (`DS-<finish time UTC>-<serial>`), issue date, tool and version, NIST SP
+800-88 Rev. 1 category (Purge, or Clear for software overwrite), drive identity (vendor/model, serial,
+WWN, firmware, capacity, interface, HDD/SSD, sector size, device path), method and every destructive or
+failed command with its exit code, start/end time (UTC and local) and duration, the drive's own completion
+report, the read-back result (bytes/sectors read, fingerprint comparison, leftover-signature check),
+warnings and the honest limits, operator details, the computer (hostname, DMI vendor/product/serial/UUID
+when readable, kernel, rescue image version), the SHA-256 of the machine-readable record and signature
+lines.
+
+**Operator details** (name, organisation, customer/order reference, asset tag per drive, location,
+witness, note) are typed into a small dialog, remembered in RAM for the session only, and printed as
+typed: the tool does not verify them.
+
+**Where it can be saved:** only on a real, writable drive mounted under `/run/media`, `/media` or `/mnt`
+(or right at `/mnt` / `/media`; plug in a USB stick and open it once in the Files app). Refused: everything of the running system (on
+the rescue system `/`, `/tmp`, `/home`, `/root`, `/run`... are RAM and vanish at power-off), RAM/overlay
+filesystems, read-only mounts, network shares, and any drive that is being erased, was erased in this
+session, or is the protected boot medium. Files are written via a temp file + fsync + rename, never
+overwrite anything (`-2`, `-3`... suffixes), and are read back and compared by SHA-256; the app shows
+the final paths.
+
+**What the hash proves:** the certificate prints the SHA-256 of the JSON record saved next to it
+(`sha256sum certificate_DS-....json`). A matching hash shows the record is unchanged since it was saved.
+It is **not** a digital signature: whoever can edit the files can also make a new, consistent pair.
+
+**Custom design:** the layout lives in `drivesanitizer/certificate_layout.py` (fonts, colours, margins,
+block order, background PNG/SVG/PDF, logo). A custom layout is a Python file with a `layout()` function,
+installed as `/etc/drivesanitizer/certificate_layout.py` (on the ISO: `iso/profile/airootfs/etc/drivesanitizer/`)
+or named by `DRIVESANITIZER_CERT_LAYOUT` (sudo/pkexec drop that variable, so the file is the reliable way). Certificates
+need `python-cairo`; SVG / PDF backgrounds also need librsvg / poppler-glib (both are on the rescue ISO).
 
 ## Source-disk protection (cannot be overridden in the UI)
 
@@ -159,6 +223,8 @@ Backend logic runs against canned `nvme`/`hdparm`/`lsblk` output and a fake `/pr
 verification runs against real image files.
 `tests/test_gui_batch.py` drives the GUI headless in `--demo` mode through `gtk4-broadwayd` (it skips
 itself when that or PyGObject is missing); run it on its own with `python3 tests/test_gui_batch.py -v`.
+`tests/test_certificate.py` covers certificate data, PDF output (checked with `pdftotext` when installed),
+the save-location rules and the no-overwrite / read-back writer.
 
 ## What has and has not been verified
 
@@ -171,6 +237,11 @@ itself when that or PyGObject is missing); run it on its own with `python3 tests
   typed count, three drives at once, one at a time with *Cancel all*, result rows, batch report
 - batch backend with stub jobs, the real prepare stage against the fake machine, and a dry-run batch with
   real read-back verification of two image files at once
+- several batches at once in `--demo` mode (Broadway): list refresh while jobs run, no probe command to a
+  drive that is being erased, ERASING chips, refused second start of a running drive, Erase menu
+- certificates: a real software-overwrite job on an image file -> certificate data -> PDF (checked with
+  pdftotext) + JSON whose `sha256sum` matches the printed hash; location rules against fake mount tables
+  and this machine's real mounts; PNG / SVG / PDF backgrounds
 - protection logic against a real `/proc` + `/sys`: the disks holding `/` and system mounts and the disk the
   app runs from were blocked
 - command-line flags exist in the installed tools: `nvme sanitize -a/-n/-p`, `nvme format -s/-l/--force`,
@@ -180,7 +251,10 @@ itself when that or PyGObject is missing); run it on its own with `python3 tests
 
 **NOT verified, hand-modelled until run on real drives:**
 - batch erase on real hardware: several real erase commands at the same time, the serialized release of
-  shared mounts / md / dm across jobs, and two namespaces of one NVMe controller in one batch
+  shared mounts / md / dm across jobs (and against the list refresh), and two namespaces of one NVMe
+  controller in one batch
+- saving a certificate onto a real USB stick on the rescue ISO (the folder chooser and the location rules
+  were only tried in Broadway and against fake / this laptop's mount tables)
 - the exact *shape* of `nvme sanitize-log -o json` (flat int vs. nested object vs. wrapped under the device
   name). The parser accepts all of those plus the plain-text output, and reports "unknown" (never success)
   if none match, but it has not seen a real drive's output

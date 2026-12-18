@@ -14,15 +14,19 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import __version__, drives as drives_mod, erased_registry as erased  # noqa: E402,F401
-from .batch import (CANCELLED, CONFLICT, COVERED, OK, BatchItem, BatchRunner, JobResult,  # noqa: E402
-                    Plan, is_hw_erase, plan)
+from . import batch as batch_mod  # noqa: E402
+from .batch import (CANCELLED, CONFLICT, COVERED, OK, BatchItem, BatchRunner, DriveInUse,  # noqa: E402
+                    JobManager, JobResult, Plan, is_hw_erase, plan)
 from .demo import DemoJob  # noqa: E402
+from . import eraser  # noqa: E402
 from .eraser import Job, Options, unfreeze  # noqa: E402
 from .model import Drive, Method, human_size, human_time  # noqa: E402
+from . import certificate, certsave  # noqa: E402
 from .protect import Env  # noqa: E402
+from .protect import Mount as ProtectMount  # noqa: E402
 from .util import Runner  # noqa: E402
 
 log = logging.getLogger("drivesanitizer")
@@ -60,6 +64,8 @@ CSS = b"""
 .batchbar { padding: 8px 12px; border-top: 1px solid #d0d0d0; }
 """
 
+BUSY_CHIP = {"erasing": ("ERASING", "chip-warn"), "queued": ("QUEUED", "chip-mute")}
+CERTIFIABLE = ("proven-empty", "verified", "unverified")
 STATE_CHIP = {
     "ready": ("READY", "chip-ok"), "protected": ("PROTECTED", "chip-bad"),
     "frozen": ("FROZEN", "chip-warn"), "locked": ("LOCKED", "chip-warn"),
@@ -315,12 +321,13 @@ class BatchConfirmDialog(_ConfirmBase):
 
     def __init__(self, parent: Gtk.Window, the_plan: Plan, options: Options, parallel: bool,
                  on_confirm: Callable[[], None], demo: bool, dry_run: bool,
-                 erased_before: Optional[Dict[str, "erased.Entry"]] = None):
+                 erased_before: Optional[Dict[str, "erased.Entry"]] = None,
+                 unavailable: Optional[List[Tuple[BatchItem, str]]] = None):
         super().__init__(title="Confirm erase")
         self.on_confirm = on_confirm
         n = len(the_plan.items)
         root = self._setup(parent, "Confirm erase", 860)
-        head = f"Erase these {n} drives?"
+        head = f"Erase these {n} drives?" if n != 1 else "Erase this drive?"
         if demo or dry_run:
             head += " (DEMO / DRY RUN: nothing will be changed)"
         root.append(label(head, "title-big"))
@@ -361,6 +368,9 @@ class BatchConfirmDialog(_ConfirmBase):
             lines = [f"{p} is NOT selected but WILL BE ERASED by the command for {by}" for p, by in extra.items()]
             lines += [f"One command erases all of: {x}" for x in multi]
             root.append(box_with("bad", "Devices erased additionally", lines))
+        if unavailable:
+            root.append(box_with("warn", "Not available: already being erased by another job",
+                                 [f"{it.path} ({it.drive.title}): {why}" for it, why in unavailable]))
         if the_plan.conflicts:
             root.append(box_with("bad", "Will NOT be erased in this batch",
                                  [f"{it.path}: {it.note}" for it in the_plan.conflicts]))
@@ -379,15 +389,18 @@ class BatchConfirmDialog(_ConfirmBase):
             opts.append("thorough content check")
         mode = "all drives at the same time" if parallel else "one drive at a time"
         root.append(label(f"Mode: {mode}. Options: {', '.join(opts)}.", "sub"))
-        root.append(label(f"ALL DATA ON THESE {n} DRIVES WILL BE DESTROYED. This cannot be undone.", "row-title"))
-        row = hbox(8)
-        row.append(label(f"Type the number of drives ({n}) to confirm:", wrap=False))
-        self.entry = Gtk.Entry(width_chars=4, max_length=4)
-        self.entry.connect("changed", lambda *_: self._update_go())
-        row.append(self.entry)
-        root.append(row)
-        self._need = str(n)
-        self._buttons(root, f"Erase {n} drives")
+        root.append(label(f"ALL DATA ON THESE {n} DRIVES WILL BE DESTROYED. This cannot be undone."
+                          if n != 1 else "ALL DATA ON THIS DRIVE WILL BE DESTROYED. This cannot be undone.",
+                          "row-title"))
+        if n >= 2:
+            row = hbox(8)
+            row.append(label(f"Type the number of drives ({n}) to confirm:", wrap=False))
+            self.entry = Gtk.Entry(width_chars=4, max_length=4)
+            self.entry.connect("changed", lambda *_: self._update_go())
+            row.append(self.entry)
+            root.append(row)
+            self._need = str(n)
+        self._buttons(root, f"Erase {n} drives" if n != 1 else "Erase drive")
 
 
 # -- one card on the progress page ----------------------------------------------------------------
@@ -395,8 +408,13 @@ class JobCard:
     STAGE_ROWS = [("prepare", "Safety checks"), ("snapshot", "Record fingerprint of the old data"),
                   ("erase", "Erase"), ("zero", "Zero-fill pass"), ("verify", "Verify by reading every sector")]
 
-    def __init__(self, item: BatchItem, opts: Options, single: bool, on_cancel: Callable[["JobCard"], None]):
+    def __init__(self, item: BatchItem, opts: Options, single: bool, on_cancel: Callable[["JobCard"], None],
+                 on_save: Optional[Callable[["JobCard"], None]] = None):
         d, m = item.drive, item.method
+        self.item = item
+        self.on_save = on_save
+        self.result: Optional[JobResult] = None
+        self.save_btn: Optional[Gtk.Button] = None
         self.path, self.method, self.single = d.path, m, single
         self.finished = False
         self.cancel_requested = False
@@ -503,9 +521,29 @@ class JobCard:
             style, text = "bad", res.error or "Failed"
         self.msg.set_text(ICON[style] + text)
         self.msg.add_css_class(f"text-{style}")
+        self.result = res
         if self.stage_lbl is not None:
             self.stage_lbl.set_text("Finished" if res.status == OK else
                                     "Cancelled" if res.status == CANCELLED else "Failed")
+        exp = Gtk.Expander(label="Result details")
+        body = vbox(8)
+        body.set_margin_top(6)
+        if res.report is not None:
+            report_details(body, res.report, LEVEL_STYLE.get(res.report["level"], "warn"))
+        elif res.status == CANCELLED:
+            body.append(box_with("warn", "Cancelled", [
+                "Nothing was changed." if "before" in res.error else
+                "If it had already started erasing, the drive may be partly erased. Run the erase again."]))
+        else:
+            body.append(box_with("bad", error_title(res.error), [res.error or "Unknown error"]))
+        exp.set_child(body)
+        exp.set_expanded(style == "bad")
+        self.box.append(exp)
+        if res.report is not None and res.report.get("level") in CERTIFIABLE and self.on_save is not None:
+            self.save_btn = Gtk.Button(label="Save certificate\u2026")
+            self.save_btn.set_halign(Gtk.Align.START)
+            self.save_btn.connect("clicked", lambda *_: self.on_save(self))
+            self.box.append(self.save_btn)
 
 
 # -- main window -------------------------------------------------------------------------------
@@ -527,19 +565,27 @@ class MainWindow(Gtk.ApplicationWindow):
         self.group_buttons: Dict[str, Gtk.Button] = {}
         self._sig = ""
         self._scanning = False
-        self._job_running = False
         self._syncing = False
         self._filling = False
         self._method_list: List[Method] = []
-        self.batch: Optional[BatchRunner] = None
-        self.cards: Dict[str, JobCard] = {}
-        self.result_rows: Dict[str, Gtk.Widget] = {}
+        self.manager = JobManager()                   # every batch of this session
+        self.busy: Dict[str, str] = {}                # path -> 'erasing' | 'queued' (snapshot)
+        self.busy_chips: Dict[str, Gtk.Label] = {}
+        self.state_chips: Dict[str, Gtk.Label] = {}
+        self.cards: Dict[Tuple[int, str], JobCard] = {}
+        self.sections: Dict[int, "BatchSection"] = {}
+        self.unfreeze_btn: Optional[Gtk.Button] = None
+        self.erase_btn: Optional[Gtk.Button] = None
         self._plock = threading.Lock()
-        self._pending: Dict[str, Tuple[str, Optional[float], str]] = {}
-        self._pending_done: Dict[str, JobResult] = {}
+        self._pending: Dict[Tuple[int, str], Tuple[str, Optional[float], str]] = {}
+        self._pending_done: Dict[Tuple[int, str], JobResult] = {}
         self._pending_log: List[str] = []
-        self._log_state: Dict[str, Tuple[str, float]] = {}
+        self._log_state: Dict[Tuple[int, str], Tuple[str, float]] = {}
         self._flush_id = 0
+        self.last_message = ""
+        self.last_cert_result: Optional[Tuple[Optional[List[Tuple[str, str]]], str]] = None
+        # tests may replace the location check (fake mount layout); None = the real one
+        self.cert_location_check: Optional[Callable[[str], Optional[str]]] = None
 
         self.header = close_only_headerbar()
         self.refresh_btn = Gtk.Button(label="Refresh")
@@ -557,10 +603,13 @@ class MainWindow(Gtk.ApplicationWindow):
         outer.append(self.root_banner)
         self.stack = Gtk.Stack(vexpand=True, hexpand=True)
         outer.append(self.stack)
-        self.stack.add_named(self._build_list_page(), "list")
-        self.stack.add_named(self._build_progress_page(), "progress")
-        self.stack.add_named(self._build_result_page(), "result")
+        self.stack.add_titled(self._build_list_page(), "list", "Drives")
+        self.jobs_page = self._build_jobs_page()
+        self.stack.add_titled(self.jobs_page, "jobs", "Jobs")
         self.stack.set_visible_child_name("list")
+        self.switcher = Gtk.StackSwitcher(stack=self.stack)
+        self.header.set_title_widget(self.switcher)
+        self.header.pack_end(self._build_erase_menu())
 
         self.connect("close-request", self._on_close)
         if not demo and hasattr(os, "geteuid") and os.geteuid() != 0:
@@ -679,8 +728,14 @@ class MainWindow(Gtk.ApplicationWindow):
         return Options(verify=self.verify_cb.get_active(), zero_fill=self.zero_cb.get_active(),
                        thorough=self.thorough_cb.get_active())
 
+    @property
+    def _job_running(self) -> bool:
+        """Any job of any batch still running or queued."""
+        return self.manager.any_active()
+
     def _poll(self) -> bool:
-        if (self.stack.get_visible_child_name() == "list" and not self._job_running
+        # keeps running while jobs run: drives that are being erased are simply not probed
+        if (self.stack.get_visible_child_name() == "list"
                 and not self._scanning and not self._has_modal()):
             self.refresh(force=False)
         return True
@@ -690,22 +745,40 @@ class MainWindow(Gtk.ApplicationWindow):
                    for w in Gtk.Window.list_toplevels())
 
     def refresh(self, force: bool = False) -> None:
-        if self._scanning or self._job_running:
+        if self._scanning:
             return
         self._scanning = True
         if force:
             self.status_lbl.set_text("Scanning drives...")
 
         def work() -> None:
+            # Never overlap a job's safety-check stage: that stage unmounts / stops md / removes dm
+            # devices, and a refresh opening those devices (lsblk, hdparm, nvme) at that moment can
+            # make the release fail with "device busy". Jobs take the same lock for that stage.
+            lock = eraser.PREPARE_LOCK
+            if force:
+                while not lock.acquire(timeout=1.0):
+                    pass                                # a job's safety check is running; wait for it
+            elif not lock.acquire(blocking=False):
+                GLib.idle_add(self._scan_skipped)       # try again at the next poll
+                return
             try:
-                ds = drives_mod.discover(self.env, self.runner)
+                busy = batch_mod.busy_paths()           # read under the lock: no job can start meanwhile
+                ds = drives_mod.discover(self.env, self.runner, skip_probe=busy)
+                busy = drives_mod.expand_skip(ds, busy)  # + namespaces sharing a busy NVMe controller
                 err = ""
             except Exception as e:                     # noqa: BLE001
-                ds, err = [], f"{e}"
+                ds, err, busy = [], f"{e}", set()
                 log.exception("discover failed")
-            GLib.idle_add(self._set_drives, ds, err, force)
+            finally:
+                lock.release()
+            GLib.idle_add(self._set_drives, ds, err, force, busy)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _scan_skipped(self) -> bool:
+        self._scanning = False
+        return False
 
     # -- per-drive method choice and check boxes ------------------------------------------
     def effective_method(self, d: Drive) -> Optional[Method]:
@@ -715,6 +788,9 @@ class MainWindow(Gtk.ApplicationWindow):
         return d.recommended
 
     def checkable(self, d: Drive) -> Tuple[bool, str]:
+        if d.path in self.busy:
+            return False, ("Being erased by a running job (see Jobs)." if self.busy[d.path] == "erasing"
+                           else "Queued in a running batch (see Jobs).")
         st = d.state
         if st == "protected":
             return False, "Protected, cannot be erased: " + d.protected[0]
@@ -731,13 +807,20 @@ class MainWindow(Gtk.ApplicationWindow):
                            else "No erase method is available for this drive.")
         return True, "Include this drive in the batch erase"
 
-    def _set_drives(self, ds: List[Drive], err: str, force: bool) -> bool:
+    def _set_drives(self, ds: List[Drive], err: str, force: bool, skipped: Optional[Set[str]] = None) -> bool:
         self._scanning = False
         if err:
             self.status_lbl.set_text(f"Could not list drives: {err}")
             return False
+        if skipped:
+            # drives that a job is erasing were not probed: keep the last known entry for them
+            old = {d.path: d for d in self.drives}
+            ds = [old.get(d.path, d) if d.path in skipped else d for d in ds]
+        self.busy = batch_mod.in_use()
         self.erased = {}
         for d in ds:
+            if d.path in self.busy:
+                continue
             e = erased.lookup(d)              # also drops entries of drives that hold data again
             if e is not None:
                 self.erased[d.path] = e
@@ -757,7 +840,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self.listbox.remove(row)
             row = self.listbox.get_row_at_index(0)
         self.row_checks, self.rows, self.group_headers, self.group_buttons = {}, {}, [], {}
-        self.erased_chips = {}
+        self.erased_chips, self.busy_chips, self.state_chips = {}, {}, {}
         pick = None
         first = None
         for gid, title, members in drives_mod.grouped(ds):
@@ -771,9 +854,11 @@ class MainWindow(Gtk.ApplicationWindow):
                     pick = r
         self.checked = {p for p in self.checked if p in self.row_checks and self.row_checks[p].get_sensitive()}
         self._sync_checks()
-        n_ready = sum(1 for d in ds if d.state == "ready")
-        self.status_lbl.set_text(f"{len(ds)} drive(s) found, {n_ready} ready to erase" if ds
-                                 else "No drives found.")
+        n_ready = sum(1 for d in ds if d.state == "ready" and d.path not in self.busy)
+        txt = f"{len(ds)} drive(s) found, {n_ready} ready to erase" if ds else "No drives found."
+        if self.busy:
+            txt += f", {len(self.busy)} being erased"
+        self.status_lbl.set_text(txt + (f"  \u2014  {self.last_message}" if self.last_message else ""))
         pick = pick or first
         if pick is not None:
             self.listbox.select_row(pick)
@@ -836,8 +921,14 @@ class MainWindow(Gtk.ApplicationWindow):
             ec = erased_chip(e)
             self.erased_chips[d.path] = ec
             box.append(ec)
+        bc = chip("", "chip-warn")
+        bc.set_visible(False)
+        self.busy_chips[d.path] = bc
+        self.state_chips[d.path] = c
+        box.append(bc)
         box.append(c)
         r.set_child(box)
+        self._apply_busy_chip(d.path)
         self.rows[d.path] = r
         return r
 
@@ -884,9 +975,52 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _update_batch_btn(self) -> None:
         n = len(self.checked)
-        self.batch_btn.set_label(f"Erase {n} selected drive{'s' if n != 1 else ''}…" if n
-                                 else "Erase selected drives…")
-        self.batch_btn.set_sensitive(n >= 1 and not self._job_running)
+        text = (f"Erase {n} selected drive{'s' if n != 1 else ''}\u2026" if n else "Erase selected drives\u2026")
+        self.batch_btn.set_label(text)
+        self.batch_btn.set_sensitive(n >= 1)
+        if hasattr(self, "menu_erase_sel"):
+            self.menu_erase_sel.set_label(text)
+            self.menu_erase_sel.set_sensitive(n >= 1)
+            nready = len(self._ready_items(include_busy=False))
+            self.menu_erase_all.set_label(f"Erase all ready drives ({nready})\u2026")
+            self.menu_erase_all.set_sensitive(nready >= 1)
+
+    # -- jobs <-> list: ERASING / QUEUED state, updated in place (no list rebuild) -----------------
+    def _apply_busy_chip(self, path: str) -> None:
+        bc = self.busy_chips.get(path)
+        if bc is None:
+            return
+        st = self.busy.get(path)
+        sc = self.state_chips.get(path)
+        if sc is not None:
+            sc.set_visible(st is None)          # "READY" next to "ERASING" would be confusing
+        if st is None:
+            bc.set_visible(False)
+            return
+        text, css = BUSY_CHIP[st]
+        bc.set_text(text)
+        for c in ("chip-warn", "chip-mute"):
+            bc.remove_css_class(c)
+        bc.add_css_class(css)
+        bc.set_tooltip_text("Part of a running batch; see Jobs.")
+        bc.set_visible(True)
+
+    def _sync_busy(self) -> None:
+        new = batch_mod.in_use()
+        if new == self.busy:
+            return
+        changed = set(new) ^ set(self.busy) | {p for p in new if self.busy.get(p) != new[p]}
+        self.busy = new
+        for p in changed:
+            self._apply_busy_chip(p)
+            d = drives_mod.find(self.drives, p)
+            if d is not None:
+                self._update_checkable(d)
+        if self.selected is not None and self.selected.path in changed:
+            self._show_detail(self.selected)
+        if self.unfreeze_btn is not None:
+            self.unfreeze_btn.set_sensitive(not self._job_running)
+        self._update_batch_btn()
 
     def _on_row_selected(self, _lb, row) -> None:
         d = getattr(row, "drive", None) if row is not None else None
@@ -902,6 +1036,19 @@ class MainWindow(Gtk.ApplicationWindow):
         self.detail.append(label(d.title, "title-big"))
         self.detail.append(label(f"{human_size(d.size)} · {d.kind_label} · {d.path} · "
                                  f"serial {d.serial or 'n/a'}", "sub", selectable=True))
+        self.erase_btn = None
+        self.unfreeze_btn = None
+        if d.path in self.busy:
+            b = box_with("warn", "This drive is being erased right now" if self.busy[d.path] == "erasing"
+                         else "This drive is queued in a running batch",
+                         ["Progress, cancel and the result are on the Jobs page. It cannot be started again "
+                          "until that job has finished."])
+            jb = Gtk.Button(label="Show jobs")
+            jb.set_halign(Gtk.Align.START)
+            jb.connect("clicked", lambda *_: self.stack.set_visible_child_name("jobs"))
+            b.append(jb)
+            self.detail.append(b)
+            return
         e = self.erased.get(d.path)
         if e is not None:
             self.detail.append(box_with("ok" if e.verified else "warn",
@@ -935,6 +1082,7 @@ class MainWindow(Gtk.ApplicationWindow):
             btn = Gtk.Button(label="Unfreeze (sleep 6 s, screen goes dark)")
             btn.set_halign(Gtk.Align.START)
             btn.set_sensitive(not self._job_running)
+            btn.set_tooltip_text("Not possible while any erase is running: the PC would be suspended.")
             btn.connect("clicked", lambda *_: self._unfreeze(btn))
             fb.append(btn)
             self.unfreeze_btn = btn
@@ -1013,7 +1161,7 @@ class MainWindow(Gtk.ApplicationWindow):
             elif m is None or not m.recommended:
                 self.method_choice[d.path] = m.id if m else ""
             self._update_checkable(d)
-        self.erase_btn.set_sensitive(m is not None and not self._job_running)
+        self.erase_btn.set_sensitive(m is not None and d.path not in self.busy)
         if m is None:
             self.method_desc.set_text("Choose a method." if self._method_list else "")
             self.method_reason.set_text("")
@@ -1047,326 +1195,556 @@ class MainWindow(Gtk.ApplicationWindow):
         return False
 
     # -- start ------------------------------------------------------------------------------------------
+    def _ordered_drives(self) -> List[Drive]:
+        return [d for _g, _t, ms in drives_mod.grouped(self.drives) for d in ms]
+
+    def _ready_items(self, include_busy: bool = True) -> List[BatchItem]:
+        return [BatchItem(d, self.effective_method(d)) for d in self._ordered_drives()
+                if d.state == "ready" and self.effective_method(d) is not None
+                and (include_busy or d.path not in self.busy)]
+
     def _on_erase_clicked(self) -> None:
         d, m = self.selected, self._current_method()
-        if d is None or m is None or d.protected or self._job_running:
+        if d is None or m is None or d.protected or d.path in self.busy:
             return
-        opts = self.options()
-        ConfirmDialog(self, d, m, opts, lambda: self._start([BatchItem(d, m)], opts, None),
-                      self.demo, self.dry_run, erased_before=self.erased.get(d.path)).present()
+        self._confirm_and_start([BatchItem(d, m)], single_button=True)
 
     def _on_batch_clicked(self) -> None:
-        if self._job_running:
-            return
-        items = []
-        for d in (d for _g, _t, ms in drives_mod.grouped(self.drives) for d in ms):
-            if d.path in self.checked and self.checkable(d)[0]:
-                items.append(BatchItem(d, self.effective_method(d)))
-        if not items:
-            return
+        items = [BatchItem(d, self.effective_method(d)) for d in self._ordered_drives()
+                 if d.path in self.checked and self.checkable(d)[0]]
+        if items:
+            self._confirm_and_start(items)
+
+    def _on_erase_all_ready(self) -> None:
+        items = self._ready_items()
+        if items:
+            self._confirm_and_start(items)
+
+    def _confirm_and_start(self, items: List[BatchItem], single_button: bool = False) -> None:
+        """Every erase (single drive, ticked drives, all ready drives) goes through here; it may run
+        while other batches are running. Drives already in a running/queued job are listed as
+        unavailable and left out."""
         opts = self.options()
-        mp = None if self.par_rb.get_active() else 1
-        if len(items) == 1:
-            it = items[0]
-            ConfirmDialog(self, it.drive, it.method, opts, lambda: self._start(items, opts, mp),
+        mp = None if (single_button or self.par_rb.get_active()) else 1
+        blocked = batch_mod.blocked_items(items)
+        avail = [it for it in items if all(it is not b for b, _w in blocked)]
+        if not avail:
+            self._message("Nothing to start: " + "; ".join(f"{it.path} {why}" for it, why in blocked))
+            return
+        if len(avail) == 1 and not blocked:
+            it = avail[0]
+            ConfirmDialog(self, it.drive, it.method, opts, lambda: self._start(plan(avail), opts, mp),
                           self.demo, self.dry_run, erased_before=self.erased.get(it.path)).present()
             return
-        p = plan(items)
-        BatchConfirmDialog(self, p, opts, mp is None, lambda: self._start(p.items, opts, mp, p),
-                           self.demo, self.dry_run, erased_before=dict(self.erased)).present()
+        p = plan(avail)
+        BatchConfirmDialog(self, p, opts, mp is None, lambda: self._start(p, opts, mp),
+                           self.demo, self.dry_run, erased_before=dict(self.erased),
+                           unavailable=blocked).present()
 
-    # ---------------------------------------------------------------- progress page
-    def _build_progress_page(self) -> Gtk.Widget:
-        page = vbox(12)
-        pad(page, 24)
+    def _message(self, text: str) -> None:
+        self.last_message = text
+        self.status_lbl.set_text(text)
+        self.p_msg.set_text(text)
+
+    # ---------------------------------------------------------------- Erase menu (header bar)
+    def _build_erase_menu(self) -> Gtk.Widget:
+        self.erase_menu = Gtk.MenuButton(label="Erase")
+        self.erase_menu.set_tooltip_text("Start new erases at any time, also while others are running")
+        pop = Gtk.Popover()
+        box = vbox(2)
+        pad(box, 6)
+
+        def item(text: str, fn: Callable[[], None]) -> Gtk.Button:
+            b = Gtk.Button(label=text)
+            b.add_css_class("flat")
+            b.get_child().set_xalign(0) if isinstance(b.get_child(), Gtk.Label) else None
+
+            def go(*_a) -> None:
+                pop.popdown()
+                fn()
+            b.connect("clicked", go)
+            box.append(b)
+            return b
+
+        self.menu_erase_sel = item("Erase selected drives…", self._on_batch_clicked)
+        self.menu_erase_all = item("Erase all ready drives…", self._on_erase_all_ready)
+        box.append(Gtk.Separator())
+        self.menu_select_ready = item("Select all ready", lambda: self._select_ready(None))
+        self.menu_select_none = item("Select none", self._select_none)
+        box.append(Gtk.Separator())
+        self.menu_show_jobs = item("Show jobs", lambda: self.stack.set_visible_child_name("jobs"))
+        pop.set_child(box)
+        self.erase_menu.set_popover(pop)
+        self.erase_popover = pop
+        pop.connect("show", lambda *_: self._update_batch_btn())
+        return self.erase_menu
+
+    # ---------------------------------------------------------------- Jobs page
+    def _build_jobs_page(self) -> Gtk.Widget:
+        page = vbox(10)
+        pad(page, 20)
         head = hbox(12)
-        self.p_title = label("", "title-big", wrap=False)
-        self.p_title.set_hexpand(True)
-        head.append(self.p_title)
-        self.p_count = label("", "row-title", wrap=False)
-        head.append(self.p_count)
-        self.cancel_all_btn = Gtk.Button(label="Cancel all")
-        self.cancel_all_btn.connect("clicked", lambda *_: self._cancel_all())
-        head.append(self.cancel_all_btn)
-        self.p_head = head
+        t = label("Erase jobs of this session", "title-big", wrap=False)
+        t.set_hexpand(True)
+        head.append(t)
+        self.jobs_count = label("", "row-title", wrap=False)
+        head.append(self.jobs_count)
+        self.clear_btn = Gtk.Button(label="Clear finished")
+        self.clear_btn.connect("clicked", lambda *_: self._clear_finished())
+        head.append(self.clear_btn)
         page.append(head)
-        self.p_warn = box_with("warn", "Do not power off, unplug or close this window", [
-            "Interrupting a hardware erase can leave the drive in an undefined state."])
+        self.p_warn = box_with("warn", "Do not power off, unplug or close this window while erases run", [
+            "Interrupting a hardware erase can leave the drive in an undefined state. You can keep using the "
+            "Drives page and start more erases meanwhile."])
         page.append(self.p_warn)
         self.p_note = label("", "text-warn")
         self.p_note.set_visible(False)
         page.append(self.p_note)
         sc = Gtk.ScrolledWindow(vexpand=True)
         sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.cards_box = vbox(10)
-        sc.set_child(self.cards_box)
+        self.jobs_box = vbox(18)
+        self.jobs_empty = label("No erase has been started yet. Pick drives on the Drives page.", "sub")
+        self.jobs_box.append(self.jobs_empty)
+        sc.set_child(self.jobs_box)
         page.append(sc)
         self.p_msg = label("", "sub")
         page.append(self.p_msg)
         exp = Gtk.Expander(label="Details")
         self.p_log = Gtk.TextView(editable=False, monospace=True)
-        lsc = Gtk.ScrolledWindow(min_content_height=120)
+        lsc = Gtk.ScrolledWindow(min_content_height=110)
         lsc.set_child(self.p_log)
         exp.set_child(lsc)
         page.append(exp)
+        self._update_jobs_header()
         return page
 
-    def _start(self, items: List[BatchItem], opts: Options, max_parallel: Optional[int],
-               the_plan: Optional[Plan] = None) -> None:
-        if self._job_running:
+    def _update_jobs_header(self) -> None:
+        n = self.manager.active_jobs()
+        jp = getattr(self, "jobs_page", None)
+        page = self.stack.get_page(jp) if jp is not None else None
+        if page is not None:
+            page.set_title(f"Jobs ({n} running)" if n else "Jobs")
+        self.jobs_count.set_text(f"{n} running" if n else "nothing running")
+        self.p_warn.set_visible(n > 0)
+        self.clear_btn.set_sensitive(any(c.finished for c in self.cards.values())
+                                     or any(not br.running for br in self.manager.batches))
+
+    def _start(self, p: Plan, opts: Options, max_parallel: Optional[int]) -> None:
+        br = BatchRunner(p, opts, self.env, self.runner, job_cls=DemoJob if self.demo else Job,
+                         report_dir=self.report_dir, max_parallel=max_parallel, demo=self.demo)
+        br._progress_cb = lambda path, st, fr, msg: self._progress_cb(br.number, path, st, fr, msg)
+        br._done_cb = lambda path, res: self._job_done_cb(br.number, path, res)
+        br._finished_cb = lambda b: GLib.idle_add(self._finish_batch, b)
+        try:
+            self.manager.start(br)      # claims the drives; refused if one is already being erased
+        except DriveInUse as e:
+            self._message(f"Not started: {e}. Nothing was changed; refresh and try again.")
             return
-        p = the_plan or plan(items)
-        single = len(p.items) == 1
-        self.batch = BatchRunner(p, opts, self.env, self.runner, job_cls=DemoJob if self.demo else Job,
-                                 report_dir=self.report_dir, max_parallel=max_parallel,
-                                 progress=self._progress_cb, on_job_done=self._job_done_cb,
-                                 on_finished=lambda br: GLib.idle_add(self._finish_batch, br),
-                                 demo=self.demo)
-        self._job_running = True
-        self.checked.clear()                         # erased drives must be ticked again deliberately
+        self.checked.difference_update({it.path for it in p.items})
         self._sync_checks()
-        self._update_batch_btn()
-        self.refresh_btn.set_sensitive(False)
-        btn = getattr(self, "unfreeze_btn", None)
-        if btn is not None:
-            btn.set_sensitive(False)
-        with self._plock:
-            self._pending.clear()
-            self._pending_done.clear()
-            self._pending_log.clear()
-            self._log_state.clear()
-        clear(self.cards_box)
-        self.cards = {}
-        n = len(p.runs)
-        for it in p.runs:
-            card = JobCard(it, opts, single, self._cancel_one)
-            self.cards[it.path] = card
-            self.cards_box.append(card.box)
-        if p.covered or p.conflicts:
-            self.cards_box.append(box_with("warn", "Not run separately",
-                                           [f"{it.path}: {it.note}" for it in p.covered + p.conflicts]))
-        self.p_head.set_visible(not single)
-        if single:
-            self.p_title.set_text("")
-        else:
-            mode = "at the same time" if self.batch.max_parallel > 1 else "one at a time"
-            self.p_title.set_text(f"Erasing {n} drive{'s' if n != 1 else ''} ({mode})")
-        self.p_count.set_text(f"0 of {n} finished")
-        self.cancel_all_btn.set_sensitive(True)
-        self.cancel_all_btn.set_label("Cancel all")
-        self.p_note.set_visible(False)
-        self.p_msg.set_text("")
-        self.p_log.get_buffer().set_text("")
-        self.stack.set_visible_child_name("progress")
-        self._flush_id = GLib.timeout_add(150, self._flush)
-        self.batch.start()
+        sec = BatchSection(self, br, opts)
+        self.sections[br.number] = sec
+        if self.jobs_empty.get_parent() is not None:
+            self.jobs_box.remove(self.jobs_empty)
+        self.jobs_box.prepend(sec.box)                # newest on top
+        self._sync_busy()
+        self._update_jobs_header()
+        self.stack.set_visible_child_name("jobs")
+        if not self._flush_id:
+            self._flush_id = GLib.timeout_add(150, self._flush)
 
     # progress callbacks come from worker threads: only store, render in _flush on the main loop
-    def _progress_cb(self, path: str, stage: str, frac: Optional[float], msg: str) -> None:
+    def _progress_cb(self, num: int, path: str, stage: str, frac: Optional[float], msg: str) -> None:
         now = time.monotonic()
+        key = (num, path)
         with self._plock:
-            self._pending[path] = (stage, frac, msg)
-            last_stage, last_t = self._log_state.get(path, ("", 0.0))
+            self._pending[key] = (stage, frac, msg)
+            last_stage, last_t = self._log_state.get(key, ("", 0.0))
             if msg and (stage != last_stage or now - last_t > 5):
-                self._log_state[path] = (stage, now)
-                self._pending_log.append(f"[{time.strftime('%H:%M:%S')}] {path}: {msg}")
+                self._log_state[key] = (stage, now)
+                self._pending_log.append(f"[{time.strftime('%H:%M:%S')}] #{num} {path}: {msg}")
 
-    def _job_done_cb(self, path: str, res: JobResult) -> None:
+    def _job_done_cb(self, num: int, path: str, res: JobResult) -> None:
         with self._plock:
-            self._pending_done[path] = res
+            self._pending_done[(num, path)] = res
             what = res.report["headline"] if res.report else (res.error or res.status)
-            self._pending_log.append(f"[{time.strftime('%H:%M:%S')}] {path}: finished: {what}")
+            self._pending_log.append(f"[{time.strftime('%H:%M:%S')}] #{num} {path}: finished: {what}")
 
     def _flush(self) -> bool:
         with self._plock:
             pending, self._pending = self._pending, {}
             done, self._pending_done = self._pending_done, {}
             logs, self._pending_log = self._pending_log, []
-        for path, (stage, frac, msg) in pending.items():
-            card = self.cards.get(path)
+        for key, (stage, frac, msg) in pending.items():
+            card = self.cards.get(key)
             if card is not None:
                 card.update(stage, frac, msg)
-        for path, res in done.items():
-            card = self.cards.get(path)
+        for key, res in done.items():
+            card = self.cards.get(key)
             if card is not None:
                 card.done(res)
-        br = self.batch
-        if br is not None:
-            for path, card in self.cards.items():
-                card.pulse()
-                st = br.stages.get(path, "")
-                card.set_cancellable(br.cancellable(path), is_hw_erase(card.method, st))
-            n = len(self.cards)
-            self.p_count.set_text(f"{len(br.results)} of {n} finished")
-            if not any(br.cancellable(p) for p in self.cards):
-                self.cancel_all_btn.set_sensitive(False)
-            elif not br.cancel_all_flag.is_set():
-                self.cancel_all_btn.set_sensitive(True)
+        for sec in self.sections.values():
+            sec.tick()
         if logs:
             buf = self.p_log.get_buffer()
             buf.insert(buf.get_end_iter(), "\n".join(logs) + "\n")
-        if br is None or not br.running:
+        self._sync_busy()
+        self._update_jobs_header()
+        if not self.manager.any_active():
             self._flush_id = 0
             return False
         return True
 
-    def _cancel_one(self, card: JobCard) -> None:
-        if self.batch is None:
+    def _on_close(self, *_a) -> bool:
+        if self._job_running:
+            self._message("An erase is running. Please wait until every job has finished before closing.")
+            return True
+        return False
+
+    def _finish_batch(self, br: BatchRunner) -> bool:
+        if self._flush_id and not self.manager.any_active():
+            GLib.source_remove(self._flush_id)
+            self._flush_id = 0
+        self._flush()
+        sec = self.sections.get(br.number)
+        if sec is not None:
+            sec.finish()
+        head = (br.summary or {}).get("headline", "finished")
+        if self.demo:
+            head = "DEMO, nothing was erased"
+        self._message(f"Batch #{br.number} finished: {head}")
+        self._update_jobs_header()
+        self.refresh(force=True)          # the list shows the new "ERASED" info right away
+        return False
+
+    def _clear_finished(self) -> None:
+        for key in [k for k, c in self.cards.items() if c.finished]:
+            card = self.cards.pop(key)
+            parent = card.box.get_parent()
+            if parent is not None:
+                parent.remove(card.box)
+        for br in self.manager.clear_finished():
+            sec = self.sections.pop(br.number, None)
+            if sec is not None and sec.box.get_parent() is not None:
+                self.jobs_box.remove(sec.box)
+        if not self.sections and self.jobs_empty.get_parent() is None:
+            self.jobs_box.append(self.jobs_empty)
+        self.p_note.set_visible(False)
+        self._update_jobs_header()
+
+    # ---------------------------------------------------------------- certificates (filled in below)
+    def _on_save_card(self, card: JobCard) -> None:
+        sec = next((s for s in self.sections.values() if card in s.cards.values()), None)
+        if sec is not None:
+            self._save_certificates(sec.br, [card.item])
+
+    def _save_certificates(self, br: BatchRunner, items: List[BatchItem]) -> None:
+        """Operator dialog (once per batch) -> folder chooser -> validate -> render + write off the
+        main thread -> show the verified paths."""
+        missing = certificate.available()
+        if missing:
+            self._message(missing)
             return
-        if self.batch.cancel(card.path):
+        entries = []
+        for it in items:
+            r = br.result_for(it)
+            if r.report is not None and r.report.get("level") in CERTIFIABLE:
+                entries.append((it, r.report))
+        if not entries:
+            self._message("No certificate: only verified or completed erases get one.")
+            return
+
+        def on_ok(op: Dict[str, str], tags: Dict[str, str]) -> None:
+            self._ask_folder(lambda folder: self._write_certificates(folder, br, entries, op, tags))
+
+        OperatorDialog(self, [it.drive for it, _r in entries], on_ok).present()
+
+    def _ask_folder(self, callback: Callable[[str], None]) -> None:
+        start = next((p for p in ("/run/media", "/media", "/mnt") if os.path.isdir(p)), None)
+        if hasattr(Gtk, "FileDialog"):                         # GTK 4.10+
+            fd = Gtk.FileDialog(title="Choose a folder on a USB stick or another drive", modal=True)
+            if start:
+                fd.set_initial_folder(Gio.File.new_for_path(start))
+
+            def done(dlg, res) -> None:
+                try:
+                    f = dlg.select_folder_finish(res)
+                except GLib.Error:
+                    return                                      # cancelled
+                if f is not None and f.get_path():
+                    callback(f.get_path())
+            fd.select_folder(self, None, done)
+            return
+        chooser = Gtk.FileChooserNative.new("Choose a folder on a USB stick or another drive", self,
+                                            Gtk.FileChooserAction.SELECT_FOLDER, "Select", "Cancel")
+        if start:
+            try:
+                chooser.set_current_folder(Gio.File.new_for_path(start))
+            except GLib.Error:
+                pass
+
+        def resp(dlg, rid) -> None:
+            if rid == Gtk.ResponseType.ACCEPT and dlg.get_file() is not None:
+                callback(dlg.get_file().get_path())
+        chooser.connect("response", resp)
+        self._chooser = chooser                                 # keep a reference while it is open
+        chooser.show()
+
+    def _blocked_disks(self) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for d in self.drives:
+            if d.path in self.busy:
+                out[d.kname] = "is being erased right now"
+            elif erased.was_erased(d) is not None:
+                out[d.kname] = "was erased in this session (saving there would put data back on it)"
+            elif d.protected:
+                out[d.kname] = f"is a protected system / boot medium ({d.protected[0]})"
+        return out
+
+    def check_cert_location(self, folder: str) -> Optional[str]:
+        blocked = self._blocked_disks()
+
+        def disks_of(m: certsave.MountEntry) -> Set[str]:
+            return self.env.mount_disks(ProtectMount(m.mountpoint, m.fstype, m.source, m.major, m.minor))
+        return certsave.check_location(folder, disks_of=disks_of, blocked=blocked)
+
+    def _write_certificates(self, folder: str, br: BatchRunner, entries: List[Tuple[BatchItem, dict]],
+                            op: Dict[str, str], tags: Dict[str, str]) -> None:
+        check = self.cert_location_check or self.check_cert_location
+        err = check(folder)
+        if err:
+            self._cert_done(None, err)
+            return
+        self._message("Saving certificates…")
+        demo = self.demo
+
+        def work() -> None:
+            try:
+                layout = certificate.load_layout()
+                saved: List[Tuple[str, str]] = []
+                all_entries = []
+                for it, rep in entries:
+                    data = certificate.build_certificate_data(rep, it.drive, {**op, "asset_tag": tags.get(it.path, "")},
+                                                              demo=demo)
+                    record = certificate.canonical_json(data)
+
+                    def files(stem: str, data=data, record=record):
+                        integ = certificate.integrity_for(data, stem + ".json")
+                        all_entries.append((data, integ))
+                        return [(".pdf", certificate.render_pdf_bytes([(data, integ)], layout)), (".json", record)]
+                    saved += certsave.write_files(folder, certificate.file_base(data), files, exts=(".pdf", ".json"))
+                if len(all_entries) > 1:
+                    stamp = br.started.strftime("%Y%m%dT%H%M%SZ")
+                    saved += certsave.write_files(folder, f"certificates_batch{br.number}_{stamp}",
+                                                  [(".pdf", certificate.render_pdf_bytes(all_entries, layout))])
+                GLib.idle_add(self._cert_done, saved, "")
+            except Exception as e:                      # noqa: BLE001
+                log.exception("saving certificates failed")
+                GLib.idle_add(self._cert_done, None, f"Saving failed: {e}")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cert_done(self, saved: Optional[List[Tuple[str, str]]], err: str) -> bool:
+        self.last_cert_result = (saved, err)
+        if err:
+            self._message(err)
+            InfoDialog(self, "Certificate not saved", [err, certsave.MOUNT_HINT], "bad").present()
+            return False
+        lines = [f"{p}  (SHA-256 {h[:12]}…)" for p, h in saved]
+        self._message(f"{len(saved)} file(s) saved and verified in {os.path.dirname(saved[0][0])}")
+        InfoDialog(self, "Certificates saved and verified",
+                   lines + ["Every file was read back after writing and matches what was written (SHA-256)."],
+                   "ok").present()
+        return False
+
+
+class OperatorDialog(Gtk.Window):
+    """Who did the erase, for whom; remembered in RAM for this session only."""
+
+    TEXTS = [("name", "Operator name"), ("organisation", "Organisation"),
+             ("customer_reference", "Customer / order reference"), ("location", "Location"),
+             ("witness", "Witness (optional)"), ("note", "Note")]
+
+    def __init__(self, parent: Gtk.Window, drives: List[Drive], on_ok: Callable[[Dict[str, str], Dict[str, str]], None]):
+        super().__init__(title="Certificate details")
+        self.set_titlebar(close_only_headerbar("Certificate details"))
+        self.set_modal(True)
+        self.set_transient_for(parent)
+        self.set_default_size(620, -1)
+        self.on_ok = on_ok
+        self.drives = drives
+        root = vbox(10)
+        pad(root, 18)
+        self.set_child(root)
+        root.append(label("These details are printed on the certificate" + ("s" if len(drives) > 1 else "")
+                          + ". They are not checked by the tool and are kept in memory for this session only.", "sub"))
+        grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+        self.entries: Dict[str, Gtk.Entry] = {}
+        for i, (key, text) in enumerate(self.TEXTS):
+            grid.attach(label(text, "sub", wrap=False), 0, i, 1, 1)
+            e = Gtk.Entry(hexpand=True)
+            e.set_text(certificate.OPERATOR_DEFAULTS.get(key, ""))
+            grid.attach(e, 1, i, 1, 1)
+            self.entries[key] = e
+        root.append(grid)
+        root.append(label("Asset tag / inventory number per drive", "row-title"))
+        ag = Gtk.Grid(column_spacing=12, row_spacing=6)
+        self.asset_entries: Dict[str, Gtk.Entry] = {}
+        for i, d in enumerate(drives):
+            ag.attach(label(f"{d.path}  ·  {d.title}  ·  serial {d.serial or 'n/a'}", "sub", wrap=False), 0, i, 1, 1)
+            e = Gtk.Entry(hexpand=True)
+            e.set_text(certificate.ASSET_TAGS.get(erased.key_for(d), ""))
+            ag.attach(e, 1, i, 1, 1)
+            self.asset_entries[d.path] = e
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_propagate_natural_height(True)
+        sc.set_max_content_height(180)
+        sc.set_child(ag)
+        root.append(sc)
+        root.append(box_with("warn", "Where to save", [
+            "Choose a folder on a USB stick or another drive. The rescue system's own folders are in RAM and "
+            "disappear at power-off; they are refused.", certsave.MOUNT_HINT]))
+        btns = hbox(8)
+        btns.set_halign(Gtk.Align.END)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", lambda *_: self.close())
+        self.ok_btn = Gtk.Button(label="Choose folder and save…")
+        self.ok_btn.add_css_class("suggested-action")
+        self.ok_btn.connect("clicked", lambda *_: self._ok())
+        btns.append(cancel)
+        btns.append(self.ok_btn)
+        root.append(btns)
+
+    def _ok(self) -> None:
+        op = {k: e.get_text().strip() for k, e in self.entries.items()}
+        certificate.OPERATOR_DEFAULTS.update(op)
+        tags = {}
+        for d in self.drives:
+            t = self.asset_entries[d.path].get_text().strip()
+            tags[d.path] = t
+            certificate.ASSET_TAGS[erased.key_for(d)] = t
+        self.close()
+        self.on_ok(op, tags)
+
+
+class InfoDialog(Gtk.Window):
+    def __init__(self, parent: Gtk.Window, title: str, lines: List[str], kind: str = "ok"):
+        super().__init__(title=title)
+        self.set_titlebar(close_only_headerbar(title))
+        self.set_modal(True)
+        self.set_transient_for(parent)
+        self.set_default_size(640, -1)
+        root = vbox(10)
+        pad(root, 18)
+        self.set_child(root)
+        b = box_with(kind, title, [])
+        for ln in lines:
+            b.append(label(ln, selectable=True))
+        root.append(b)
+        ok = Gtk.Button(label="OK")
+        ok.set_halign(Gtk.Align.END)
+        ok.connect("clicked", lambda *_: self.close())
+        root.append(ok)
+
+
+class BatchSection:
+    """One batch on the Jobs page: header, one card per drive, summary when finished."""
+
+    def __init__(self, win: MainWindow, br: BatchRunner, opts: Options):
+        self.win, self.br = win, br
+        self.box = vbox(8)
+        head = hbox(12)
+        n = len(br.jobs)
+        mode = "at the same time" if br.max_parallel > 1 else "one at a time"
+        t = label(f"Batch #{br.number}  ·  started {br.started.astimezone().strftime('%H:%M:%S')}  "
+                  f"·  {n} drive{'s' if n != 1 else ''}" + (f" ({mode})" if n > 1 else ""),
+                  "row-title", wrap=False)
+        t.set_hexpand(True)
+        head.append(t)
+        self.count = label("", "sub", wrap=False)
+        head.append(self.count)
+        self.cancel_all_btn = Gtk.Button(label="Cancel all" if n > 1 else "Cancel")
+        self.cancel_all_btn.connect("clicked", lambda *_: self.cancel_all())
+        head.append(self.cancel_all_btn)
+        self.box.append(head)
+        self.cards: Dict[str, JobCard] = {}
+        for it in br.plan.runs:
+            card = JobCard(it, opts, False, self.cancel_one, on_save=win._on_save_card)
+            self.cards[it.path] = card
+            win.cards[(br.number, it.path)] = card
+            self.box.append(card.box)
+        if br.plan.covered or br.plan.conflicts:
+            self.box.append(box_with("warn", "Not run separately",
+                                     [f"{it.path}: {it.note}" for it in br.plan.covered + br.plan.conflicts]))
+        self.footer = vbox(6)
+        self.box.append(self.footer)
+        self.headline: Optional[Gtk.Label] = None
+        self.save_all_btn: Optional[Gtk.Button] = None
+        self.box.append(Gtk.Separator())
+        self.tick()
+
+    def tick(self) -> None:
+        br = self.br
+        self.count.set_text(f"{len(br.results)} of {len(br.jobs)} finished")
+        for path, card in self.cards.items():
+            card.pulse()
+            card.set_cancellable(br.cancellable(path), is_hw_erase(card.method, br.stages.get(path, "")))
+        if not any(br.cancellable(p) for p in self.cards):
+            self.cancel_all_btn.set_sensitive(False)
+        elif not br.cancel_all_flag.is_set():
+            self.cancel_all_btn.set_sensitive(True)
+
+    def cancel_one(self, card: JobCard) -> None:
+        if self.br.cancel(card.path):
             card.mark_cancelling()
         else:
             card.msg.set_text("A hardware erase is running inside the drive and cannot be interrupted. "
                               "It will finish on its own.")
 
-    def _cancel_all(self) -> None:
-        if self.batch is None:
-            return
-        keep = self.batch.cancel_all()
+    def cancel_all(self) -> None:
+        keep = self.br.cancel_all()
         for path, card in self.cards.items():
-            if path not in keep and path not in self.batch.results:
+            if path not in keep and path not in self.br.results:
                 card.mark_cancelling()
         self.cancel_all_btn.set_sensitive(False)
         self.cancel_all_btn.set_label("Cancelling...")
         if keep:
-            self.p_note.set_text("Still running: " + ", ".join(keep) + ". A hardware erase cannot be "
-                                 "interrupted once it has started; it will finish (and be verified) on its own.")
-            self.p_note.set_visible(True)
+            self.win.p_note.set_text(f"Batch #{self.br.number}: still running: " + ", ".join(keep)
+                                     + ". A hardware erase cannot be interrupted once it has started; it will "
+                                       "finish (and be verified) on its own.")
+            self.win.p_note.set_visible(True)
 
-    def _on_close(self, *_a) -> bool:
-        if self._job_running:
-            self.p_msg.set_text("An erase is running. Please wait until it has finished before closing.")
-            return True
-        return False
-
-    # ---------------------------------------------------------------- result page
-    def _build_result_page(self) -> Gtk.Widget:
-        sc = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
-        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        page = vbox(12)
-        pad(page, 30)
-        sc.set_child(page)
-        self.r_head = label("", "headline-ok")
-        page.append(self.r_head)
-        self.r_body = vbox(10)
-        page.append(self.r_body)
-        btns = hbox(8)
-        btns.set_halign(Gtk.Align.START)
-        self.again_btn = Gtk.Button(label="Erase another drive")
-        self.again_btn.add_css_class("suggested-action")
-        self.again_btn.connect("clicked", lambda *_: self._back_to_list())
-        quit_btn = Gtk.Button(label="Quit")
-        quit_btn.connect("clicked", lambda *_: self.close())
-        btns.append(self.again_btn)
-        btns.append(quit_btn)
-        page.append(btns)
-        return sc
-
-    def _back_to_list(self) -> None:
-        self.stack.set_visible_child_name("list")
-        self.refresh(force=True)
-
-    def _set_head(self, style: str, text: str) -> None:
-        for c in ("headline-ok", "headline-warn", "headline-bad"):
-            self.r_head.remove_css_class(c)
-        self.r_head.add_css_class(f"headline-{style}")
-        self.r_head.set_text(text)
-
-    def _finish_batch(self, br: BatchRunner) -> bool:
-        if self._flush_id:
-            GLib.source_remove(self._flush_id)
-            self._flush_id = 0
-        self._flush()
-        self._job_running = False
-        self.refresh_btn.set_sensitive(True)
-        self._update_batch_btn()
-        clear(self.r_body)
-        self.result_rows = {}
-        items = br.plan.items
-        if len(items) == 1:
-            self._result_single(items[0], br.result_for(items[0]))
-        else:
-            self._result_batch(br)
-        self.stack.set_visible_child_name("result")
-        self.refresh(force=True)          # the list shows the new "ERASED" info right away
-        return False
-
-    def _result_single(self, it: BatchItem, res: JobResult) -> None:
-        """Looks like the single-drive result always did."""
-        self.again_btn.set_label("Erase another drive")
-        rep = res.report
-        if rep is None:
-            if res.status == CANCELLED:
-                self._set_head("warn", "Cancelled")
-                self.r_body.append(label("The job was cancelled. If it had already started erasing, the "
-                                         "drive may be partly erased. Run the erase again to be sure."))
-            else:
-                self._set_head("bad", error_title(res.error))
-                self.r_body.append(box_with("bad", "What happened", [res.error or "Unknown error"]))
-            self.result_rows[it.path] = self.r_body
-            return
-        style = LEVEL_STYLE.get(rep["level"], "warn")
-        self._set_head(style, ICON[style] + rep["headline"])
-        d = rep["drive"]
-        row, _ml = title_with_method(label(f"{d['model']} · {human_size(d['size_bytes'])} · {d['path']}",
-                                           "sub", wrap=False), it.method, it.path)
-        self.r_body.append(row)
-        report_details(self.r_body, rep, style)
-        self.result_rows[it.path] = self.r_body
-
-    def _result_batch(self, br: BatchRunner) -> None:
-        self.again_btn.set_label("Erase more drives")
+    def finish(self) -> None:
+        br = self.br
+        self.cancel_all_btn.set_visible(False)
+        self.tick()
         s = br.summary or {}
         entries = s.get("drives", [])
         styles = [CATEGORY_STYLE.get(e["category"], "warn") for e in entries]
         worst = "bad" if "bad" in styles else "warn" if "warn" in styles else "ok"
         head = s.get("headline", "Finished")
-        if self.demo:          # "verified" would read as if something had been erased
+        if self.win.demo:
             other: Dict[str, int] = {}
             for e in entries:
                 if e["category"] != "verified":
                     other[e["category"]] = other.get(e["category"], 0) + 1
-            head = f"DEMO: nothing was erased ({len(entries)} drives simulated" + "".join(
-                f", {k} {c}" for c, k in other.items()) + ")"
+            head = f"DEMO: nothing was erased ({len(entries)} drive{'s' if len(entries) != 1 else ''} simulated" \
+                + "".join(f", {k} {c}" for c, k in other.items()) + ")"
         elif s.get("dry_run"):
             head = f"DRY RUN, nothing was erased: {head}"
-        self._set_head(worst, ICON[worst] + head)
-        if s.get("dry_run"):
-            self.r_body.append(box_with("warn", "Dry run / demo", ["No erase command was executed on any drive."]))
-        by_path = {it.path: it for it in br.plan.items}
-        for e in entries:                                          # worst first (summary order)
-            it = by_path[e["path"]]
-            res = br.result_for(it)
-            style = CATEGORY_STYLE.get(e["category"], "warn")
-            head = hbox(12)
-            t = label(f"{ICON[style]}{it.drive.title}  ({it.path})", f"text-{style}", wrap=False)
-            t.set_ellipsize(Pango.EllipsizeMode.END)
-            row, _ml = title_with_method(t, it.method, it.path)
-            head.append(row)
-            row.set_hexpand(True)
-            exp = Gtk.Expander()
-            exp.set_label_widget(head)
-            body = vbox(8)
-            body.set_margin_start(24)
-            body.set_margin_top(6)
-            body.append(label(e["headline"], "row-title"))
-            body.append(label(f"{human_size(it.drive.size)} · serial {it.drive.serial or 'n/a'}", "sub"))
-            if it.note:
-                body.append(label(it.note, "sub"))
-            if res.report is not None:
-                report_details(body, res.report, LEVEL_STYLE.get(res.report["level"], "warn"))
-            elif res.status == CANCELLED:
-                body.append(box_with("warn", "Cancelled", [
-                    "Nothing was changed." if "before" in res.error else
-                    "If it had already started erasing, the drive may be partly erased. Run the erase again."]))
-            else:
-                body.append(box_with("bad", error_title(res.error), [res.error or "Unknown error"]))
-            exp.set_child(body)
-            exp.set_expanded(style == "bad")
-            self.r_body.append(exp)
-            self.result_rows[it.path] = exp
+        self.headline = label(ICON[worst] + head, f"text-{worst}")
+        self.footer.append(self.headline)
         if br.summary_file:
-            self.r_body.append(label(f"Batch report saved to: {br.summary_file}", "sub", selectable=True))
+            self.footer.append(label(f"Batch report saved to: {br.summary_file}", "sub", selectable=True))
+        certifiable = [it for it in br.plan.items
+                       if br.result_for(it).report is not None
+                       and br.result_for(it).report.get("level") in CERTIFIABLE]
+        if len(certifiable) > 1:
+            self.save_all_btn = Gtk.Button(label=f"Save all certificates ({len(certifiable)})…")
+            self.save_all_btn.set_halign(Gtk.Align.START)
+            self.save_all_btn.connect("clicked", lambda *_: self.win._save_certificates(br, certifiable))
+            self.footer.append(self.save_all_btn)
 
 
 class App(Gtk.Application):

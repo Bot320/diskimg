@@ -25,6 +25,10 @@ RECORD_LEVELS = ("proven-empty", "verified", "unverified")
 
 _LOCK = threading.Lock()
 _ENTRIES: Dict[str, "Entry"] = {}
+# Every drive recorded in this session, never dropped by lookup(): a drive that was erased and has
+# since been partitioned/mounted again (e.g. to save a certificate on it) is still "erased in this
+# session" for was_erased().
+_SESSION: Dict[str, "Entry"] = {}
 _GENERATION = 0          # bumped on every change, so the UI can tell that something changed
 
 
@@ -103,6 +107,7 @@ def record(d: Drive, report: dict, method: Union[Method, str, None] = None,
               report_file=report.get("report_file", ""), demo=demo, strict_path=key.startswith("path:"))
     with _LOCK:
         _ENTRIES[key] = e
+        _SESSION[key] = e
         _bump()
     return e
 
@@ -129,7 +134,19 @@ def lookup(d: Drive) -> Optional[Entry]:
         return e
 
 
+def was_erased(d: Drive) -> Optional[Entry]:
+    """Was this physical drive erased in this session? Identity only (WWN / serial / path + model +
+    size); unlike lookup() it ignores partitions and never drops anything. Used to refuse saving
+    certificates onto a drive that was just erased (and maybe re-formatted)."""
+    with _LOCK:
+        e = _SESSION.get(key_for(d))
+    if e is None or e.model != d.model or e.size != d.size or (e.strict_path and e.path != d.path):
+        return None
+    return e
+
+
 def clear() -> None:
     with _LOCK:
         _ENTRIES.clear()
+        _SESSION.clear()
         _bump()

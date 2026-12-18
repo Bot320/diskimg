@@ -40,7 +40,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                  description="Securely erase NVMe / SATA / SAS / USB drives and verify the result.")
     ap.add_argument("--list", action="store_true", help="print detected drives and exit (no GUI)")
     ap.add_argument("--json", action="store_true", help="with --list: machine-readable output")
-    ap.add_argument("--demo", action="store_true", help="GUI with five FAKE drives; nothing is touched")
+    ap.add_argument("--demo", action="store_true", help="GUI with six FAKE drives; nothing is touched")
     ap.add_argument("--dry-run", action="store_true",
                     help="inspect real drives but never execute a destructive command")
     ap.add_argument("--protect", action="append", default=[], metavar="ENTRY",

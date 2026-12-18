@@ -89,13 +89,16 @@ def list_disks(runner: Runner) -> List[Drive]:
 
 
 def discover(env: Optional[Env] = None, runner: Optional[Runner] = None,
-             probe_only: Optional[Iterable[str]] = None) -> List[Drive]:
+             probe_only: Optional[Iterable[str]] = None,
+             skip_probe: Optional[Iterable[str]] = None) -> List[Drive]:
     """All whole disks with protection, usage and erase methods filled in.
 
     ``probe_only``: device paths that may be sent probe commands (hdparm -I, nvme id-ctrl, ...).
     Every disk is still listed and run through the protection check; disks outside the set simply
     get no methods. An erase job uses this so that it never sends IDENTIFY to a drive another job is
     erasing at that moment (that command could block until the other erase has finished).
+    ``skip_probe``: the opposite; device paths that must not be probed (the GUI's refresh passes
+    every drive a running / queued job will erase).
     """
     runner = runner or (env.runner if env else Runner())
     env = env or Env(runner=runner)
@@ -115,12 +118,22 @@ def discover(env: Optional[Env] = None, runner: Optional[Runner] = None,
     protect.compute(env, drives)
     by_path = {d.path: d for d in drives}
     allowed = None if probe_only is None else set(probe_only)
+    skip = expand_skip(drives, skip_probe or ())
     for d in drives:
-        if allowed is None or d.path in allowed:
+        if (allowed is None or d.path in allowed) and d.path not in skip:
             probe.probe(d, runner)
     for d in drives:
         probe.finalize(d, by_path)
     return sorted(drives, key=lambda d: (d.protected != [], d.path))
+
+
+def expand_skip(drives: List[Drive], skip: Iterable[str]) -> set:
+    """Busy paths plus every NVMe namespace on the same controller: NVMe probes (id-ctrl,
+    sanitize-log) go to the controller, which may be in the middle of a format / sanitize."""
+    skip = set(skip)
+    ctrls = {d.ctrl_path for d in drives if d.path in skip and d.ctrl_path}
+    ctrls |= {probe.nvme_controller_of(os.path.basename(p)) for p in skip} - {""}
+    return skip | {d.path for d in drives if d.ctrl_path and d.ctrl_path in ctrls}
 
 
 def find(drives: List[Drive], path: str) -> Optional[Drive]:

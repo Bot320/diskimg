@@ -85,6 +85,17 @@ class Registry(unittest.TestCase):
         reg.record(drv(), rep())
         self.assertIsNotNone(reg.lookup(drv()), "erased and still without partitions keeps the info")
 
+    def test_was_erased_survives_lookup_dropping_the_entry(self):
+        reg.record(drv(), rep())
+        used = drv()
+        used.parts.append(PartInfo("sda1", "/dev/sda1", "part", "vfat"))     # re-formatted to save a file on it
+        self.assertIsNone(reg.lookup(used))                                    # info dropped from the list ...
+        self.assertIsNone(reg.lookup(drv()))
+        self.assertIsNotNone(reg.was_erased(used))                            # ... but still erased this session
+        self.assertIsNone(reg.was_erased(drv(size=2)), "different drive (size) is not matched")
+        reg.clear()
+        self.assertIsNone(reg.was_erased(used))
+
     def test_no_identity_needs_same_path(self):
         reg.record(drv("sdc", serial=""), rep())
         self.assertIsNone(reg.lookup(drv("sdd", serial="")))
@@ -126,6 +137,7 @@ class FakeJob(Job):
 class RunnerRecords(unittest.TestCase):
     def setUp(self):
         reg.clear()
+        batch._reset_global_state_for_tests()
         self.dir = tempfile.mkdtemp(prefix="dserased-")
 
     def tearDown(self):

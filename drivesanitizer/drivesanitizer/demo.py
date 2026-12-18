@@ -1,6 +1,6 @@
 """Fake machine for ``--demo`` and for the tests.
 
-Five pretend drives and a pretend /proc + /sys tree, so the GUI and the whole
+Six pretend drives and a pretend /proc + /sys tree, so the GUI and the whole
 decision logic can be exercised without touching a single real disk.
 """
 from __future__ import annotations
@@ -34,6 +34,9 @@ LSBLK = {"blockdevices": [
     {"name": "/dev/sdb", "kname": "/dev/sdb", "path": "/dev/sdb", "type": "disk", "size": 1000 * GB,
      "model": "WDC WD10EZEX-08WN4A0", "vendor": "ATA", "serial": "WD-WCC6Y1234567", "tran": "sata",
      "rota": True, "rm": False, "ro": False, "maj:min": "8:16", "log-sec": 512, "wwn": "0x50014ee2b1234567"},
+    {"name": "/dev/sde", "kname": "/dev/sde", "path": "/dev/sde", "type": "disk", "size": 2000 * GB,
+     "model": "ST2000DM008-2FR102", "vendor": "ATA", "serial": "ZFL1ABCD", "tran": "sata",
+     "rota": True, "rm": False, "ro": False, "maj:min": "8:64", "log-sec": 512, "wwn": "0x5000c500a1b2c3d4"},
     {"name": "/dev/sdc", "kname": "/dev/sdc", "path": "/dev/sdc", "type": "disk", "size": 32 * GB,
      "model": "Ultra Fit", "vendor": "SanDisk", "serial": "4C530001234567890123", "tran": "usb",
      "rota": False, "rm": True, "ro": False, "maj:min": "8:32", "log-sec": 512,
@@ -98,6 +101,29 @@ Security:
 Checksum: correct
 """
 
+HDPARM_HDD_READY = """
+/dev/sde:
+
+ATA device, with non-removable media
+\tModel Number:       ST2000DM008-2FR102
+\tSerial Number:      ZFL1ABCD
+\tFirmware Revision:  0001
+\tNominal Media Rotation Rate: 7200
+Commands/features:
+\tEnabled\tSupported:
+\t    \tSecurity Mode feature set
+Security:
+\tMaster password revision code = 65534
+\t\tsupported
+\tnot\tenabled
+\tnot\tlocked
+\tnot\tfrozen
+\tnot\texpired: security count
+\t\tsupported: enhanced erase
+\t214min for SECURITY ERASE UNIT. 214min for ENHANCED SECURITY ERASE UNIT.
+Checksum: correct
+"""
+
 NVME_ID_CTRL = {"vid": 5197, "mn": "Samsung SSD 990 PRO 2TB", "sn": "S7KHNJ0X123456A", "fr": "4B2QJXD7",
                 "oacs": 0x17, "sanicap": 0x3, "fna": 0x4, "nn": 1}
 NVME_ID_NS = {"nsze": 3907029168, "flbas": 0, "dlfeat": 9}
@@ -136,7 +162,7 @@ def build_fake_root(tmp: str) -> str:
             if not os.path.lexists(dl):
                 os.symlink(f"../../devices/pci0/block/{disk}" + (f"/{part}" if part else ""), dl)
 
-    for disk in ("nvme0n1", "sda", "sdb", "sdc", "sdd", "sdz"):
+    for disk in ("nvme0n1", "sda", "sdb", "sdc", "sdd", "sde", "sdz"):
         block(disk)
     block("sdc", "sdc1", "8:33")
     block("sdz", "sdz9", "8:249")
@@ -155,6 +181,7 @@ def build() -> Tuple[Env, MockRunner, str]:
     r.add("lsblk", json.dumps(LSBLK))
     r.add("hdparm -I /dev/sda", HDPARM_SSD)
     r.add("hdparm -I /dev/sdb", HDPARM_HDD_FROZEN)
+    r.add("hdparm -I /dev/sde", HDPARM_HDD_READY)
     r.add("hdparm --sanitize-status /dev/sda",
           "\n/dev/sda:\nSanitize status:\n    State:    SD0 Sanitize Idle\n    "
           "Last Sanitize Operation Completed Without Error\n")
@@ -192,8 +219,11 @@ def pretend_wiped(env: Env, runner: MockRunner, path: str) -> None:
         try:
             with open(mi) as f:
                 lines = f.readlines()
-            with open(mi, "w") as f:
+            # write + rename: a refresh running at the same time must never read a half-written file
+            # (an empty mountinfo would briefly make the protected live stick look unprotected)
+            with open(mi + ".new", "w") as f:
                 f.writelines(ln for ln in lines if not any(f" {p} " in ln for p in parts if p))
+            os.replace(mi + ".new", mi)
         except OSError:
             pass
 
@@ -201,35 +231,41 @@ def pretend_wiped(env: Env, runner: MockRunner, path: str) -> None:
 class DemoJob(Job):
     """Walks through the real stages with sleeps; touches nothing, verifies nothing."""
 
+    pace = 1.0          # >1 = slower (tests use it to keep a batch running while starting another)
+
+    def _nap(self, t: float) -> None:
+        time.sleep(t * self.pace)
+
     def prepare(self) -> None:
-        time.sleep(0.6)
+        self._nap(0.6)
         self.affected = [self.drive]
 
     def capture(self):
-        time.sleep(1.0)
+        self._nap(1.0)
         return {}
 
     def erase(self) -> None:
         for i in range(21):
             self.check_cancel()
             self.stage("erase", i / 20, f"DEMO: pretending to erase... {i * 5}%")
-            time.sleep(0.15)
+            self._nap(0.15)
         self.evidence_ok = True
         self.evidence_text = "DEMO: no drive was contacted."
         if isinstance(self.runner, MockRunner):      # the fake drive now looks empty
             pretend_wiped(self.env, self.runner, self.drive.path)
 
     def settle(self) -> None:
-        time.sleep(0.5)
+        self._nap(0.5)
 
     def zero(self) -> None:          # never touch a device in demo mode
-        time.sleep(0.5)
+        self._nap(0.5)
 
     def verify(self, fps):
         for i in range(21):
             self.check_cancel()
             self.stage("verify", i / 20, f"DEMO: pretending to read back every sector... {i * 5}%")
-            time.sleep(0.1)
+            self._nap(0.1)
+        self.wipefs[self.drive.path] = "DEMO: not checked"
         v = verify.Verdict("verified", "DEMO: nothing was erased and nothing was verified",
                            ["This is demo mode: no real drive was touched."])
         return [(self.drive.path, v, None)]

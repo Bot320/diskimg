@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Arch package of DriveSanitizer built from this source tree:  cd drivesanitizer/packaging && makepkg -si
 pkgname=drivesanitizer
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="GTK 4 secure erase for NVMe, SATA, SAS and USB drives with verification and source-disk protection"
 arch=('any')
 url="https://github.com/Bot320/diskimg"
 license=('GPL-3.0-only')
-depends=('python' 'python-gobject' 'gtk4' 'nvme-cli' 'hdparm' 'sg3_utils' 'util-linux' 'lvm2' 'mdadm')
+depends=('python' 'python-gobject' 'python-cairo' 'gtk4' 'nvme-cli' 'hdparm' 'sg3_utils' 'util-linux' 'lvm2' 'mdadm')
+optdepends=('librsvg: SVG backgrounds for custom certificate layouts' 'poppler-glib: PDF backgrounds for custom certificate layouts')
 
 pkgver() {
   python -I -c 'import re,sys; print(re.search(r"^__version__ = \"([^\"]+)\"", open(sys.argv[1]).read(), re.M)[1])' \

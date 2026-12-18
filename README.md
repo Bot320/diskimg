@@ -78,7 +78,7 @@ off. Boot menu: German or English keyboard, "copy to RAM" (the stick can be remo
 
 DriveSanitizer (`drivesanitizer/`, see its [README](drivesanitizer/README.md)) erases NVMe, SATA, SAS and USB
 drives with the drive's own sanitize / secure-erase command, verifies the result, and refuses to touch the
-stick the ISO booted from (also with `copytoram`, via the `archisosearchuuid=` boot parameter). It is built as
+stick the ISO booted from (also with `copytoram`, via the `archisosearchuuid=` boot parameter). It can erase several drives at once, keeps working while erases run, and saves a PDF erase certificate (plus a JSON record with its SHA-256) to a drive of your choice, never into the RAM of the live system. It is built as
 its own package (`drivesanitizer/packaging/PKGBUILD`) and is only available in the graphical start menu.
 
 ## How it is built

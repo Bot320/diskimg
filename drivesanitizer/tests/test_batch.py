@@ -130,6 +130,7 @@ class FakeJob(Job):
 class Runner_(unittest.TestCase):
     def setUp(self):
         FakeJob.behaviour, FakeJob.log, FakeJob.running, FakeJob.max_running = {}, [], 0, 0
+        batch._reset_global_state_for_tests()
         self.dir = tempfile.mkdtemp(prefix="dsbatch-")
         self.runner = MockRunner()
         self.env = Env(runner=self.runner, own_paths=[])
@@ -270,7 +271,8 @@ class Runner_(unittest.TestCase):
         def bad(*_a):
             raise ValueError("ui bug")
         br, _ = self._br(self._items(["sda", "sdb"]), progress=bad, on_job_done=bad)
-        br.run()
+        with self.assertLogs("drivesanitizer", "ERROR"):
+            br.run()
         self.assertEqual({r.status for r in br.results.values()}, {batch.OK})
 
 
@@ -363,6 +365,136 @@ class PrepareConcurrency(unittest.TestCase):
             self.assertEqual(f.read(), "a")
 
 
+class GlobalStateAcrossBatches(unittest.TestCase):
+    """Several batches at the same time: drive-in-use registry and NVMe controller locks are global."""
+
+    def setUp(self):
+        FakeJob.behaviour, FakeJob.log, FakeJob.running, FakeJob.max_running = {}, [], 0, 0
+        batch._reset_global_state_for_tests()
+        self.dir = tempfile.mkdtemp(prefix="dsglob-")
+        self.runner = MockRunner()
+        self.env = Env(runner=self.runner, own_paths=[])
+
+    def tearDown(self):
+        batch._reset_global_state_for_tests()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _br(self, items, **kw):
+        return BatchRunner(plan(items), Options(verify=True), self.env, self.runner, job_cls=FakeJob,
+                           report_dir=self.dir, **kw)
+
+    def _sw(self, name):
+        d = drv(name, serial=f"S{name}")
+        return BatchItem(d, meth("sw", "software", [d.path]))
+
+    def test_second_batch_with_a_running_drive_is_refused_without_claiming_anything(self):
+        FakeJob.behaviour = {"/dev/sda": "loop"}
+        b1 = self._br([self._sw("sda")]).start()
+        self.assertEqual(batch.in_use(), {"/dev/sda": "erasing"} if b1.stages["/dev/sda"] != "queued"
+                         else {"/dev/sda": "queued"})
+        b2 = self._br([self._sw("sdb"), self._sw("sda")])
+        self.assertEqual([it.path for it, _why in batch.blocked_items(b2.plan.items)], ["/dev/sda"])
+        with self.assertRaises(batch.DriveInUse) as cm:
+            b2.start()
+        self.assertEqual(cm.exception.paths, ["/dev/sda"])
+        self.assertNotIn("/dev/sdb", batch.in_use(), "a refused batch must not claim anything")
+        self.assertFalse(b2.started_flag)
+        b3 = self._br([self._sw("sdb")]).start()                 # other drives start while sda runs
+        b3.wait(5)
+        self.assertEqual(b3.results["/dev/sdb"].status, batch.OK)
+        self.assertTrue(b1.running)
+        b1.cancel_all()
+        b1.wait(5)
+        self.assertEqual(batch.in_use(), {})
+        self._br([self._sw("sda")]).run()                         # free again once the first is done
+
+    def test_affected_and_covered_drives_are_in_use_and_released_per_job(self):
+        n1, n2, n3 = drv("nvme0n1", "1", "nvme"), drv("nvme0n2", "2", "nvme"), drv("nvme0n3", "3", "nvme")
+        san = meth("nvme-sanitize-crypto", "nvme-sanitize", [n1.path, n2.path, n3.path])
+        FakeJob.behaviour = {n1.path: "loop", "/dev/sdb": "ok"}
+        b1 = self._br([BatchItem(n1, san), BatchItem(n2, san), self._sw("sdb")], max_parallel=1)
+        b1.start()
+        self.assertEqual(set(batch.in_use()), {n1.path, n2.path, n3.path, "/dev/sdb"})
+        self.assertEqual(batch.in_use()["/dev/sdb"], "queued")
+        # a format of nvme0n3 alone would hit a device the running sanitize erases
+        blocked = batch.blocked_items([BatchItem(n3, meth("fmt", "nvme-format", [n3.path]))])
+        self.assertEqual(len(blocked), 1)
+        while "/dev/sdb" not in b1.results:
+            time.sleep(0.02)
+        b1.wait(5)
+        self.assertEqual(batch.in_use(), {})
+
+    def test_nvme_controller_lock_is_shared_between_batches(self):
+        a = drv("nvme0n1", "A", "nvme", ctrl_path="/dev/nvme0")
+        b = drv("nvme0n2", "B", "nvme", ctrl_path="/dev/nvme0")
+        c = drv("nvme1n1", "C", "nvme", ctrl_path="/dev/nvme1")
+        mk = lambda d: BatchItem(d, meth("fmt", "nvme-format", [d.path]))   # noqa: E731
+        b1, b2, b3 = self._br([mk(a)]).start(), self._br([mk(b)]).start(), self._br([mk(c)]).start()
+        for x in (b1, b2, b3):
+            x.wait(5)
+        starts = FakeJob.log
+        self.assertEqual(sorted(starts), ["/dev/nvme0n1", "/dev/nvme0n2", "/dev/nvme1n1"])
+        self.assertLessEqual(FakeJob.max_running, 2, "nvme0n1 and nvme0n2 must not overlap")
+        self.assertIs(batch.ctrl_lock("/dev/nvme0"), batch.ctrl_lock("/dev/nvme0"))
+
+    def test_job_manager_counts_and_clears(self):
+        FakeJob.behaviour = {"/dev/sda": "loop"}
+        m = batch.JobManager()
+        b1 = m.start(self._br([self._sw("sda")]))
+        b2 = m.start(self._br([self._sw("sdb")]))
+        self.assertEqual((b1.number, b2.number), (1, 2))
+        b2.wait(5)
+        self.assertEqual(m.active_jobs(), 1)
+        self.assertTrue(m.any_active())
+        self.assertEqual(m.clear_finished(), [b2])
+        self.assertEqual(m.batches, [b1])
+        with self.assertRaises(batch.DriveInUse):
+            m.start(self._br([self._sw("sda")]))
+        self.assertEqual(len(m.batches), 1, "a refused batch is not added")
+        b1.cancel_all()
+        b1.wait(5)
+        self.assertFalse(m.any_active())
+
+
+class RefreshSkipsBusyDrives(unittest.TestCase):
+    def test_skip_probe_sends_nothing_to_busy_drives_but_keeps_protection(self):
+        env, runner, tmp = demo.build()
+        try:
+            runner.calls.clear()
+            ds = {d.kname: d for d in drives.discover(env, runner, skip_probe={"/dev/sda", "/dev/nvme0n1"})}
+            probes = [" ".join(a) for a, _ in runner.calls if a[0] in ("hdparm", "nvme", "sg_opcodes")]
+            self.assertFalse([p for p in probes if "/dev/sda" in p or "nvme0" in p], probes)
+            self.assertTrue(any("/dev/sde" in p for p in probes))
+            self.assertEqual(ds["sda"].methods, [])
+            self.assertTrue(ds["sdc"].protected)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class RefreshSkipsWholeNvmeController(unittest.TestCase):
+    def test_busy_namespace_keeps_its_controller_unprobed(self):
+        import json as _json
+        from drivesanitizer.util import CmdResult
+        env, runner, tmp = demo.build()
+        try:
+            lsblk = _json.loads(_json.dumps(demo.LSBLK))
+            ns2 = dict(lsblk["blockdevices"][0])
+            ns2.update(name="/dev/nvme0n2", kname="/dev/nvme0n2", path="/dev/nvme0n2", children=[],
+                       **{"maj:min": "259:5"})
+            lsblk["blockdevices"].append(ns2)
+            runner.table.insert(0, ("lsblk", CmdResult([], 0, _json.dumps(lsblk), "")))
+            runner.add("nvme id-ns /dev/nvme0n2", _json.dumps(demo.NVME_ID_NS))
+            os.makedirs(f"{tmp}/sys/devices/pci0/block/nvme0n2")
+            os.symlink("../../devices/pci0/block/nvme0n2", f"{tmp}/sys/class/block/nvme0n2")
+            runner.calls.clear()
+            ds = drives.discover(env, runner, skip_probe={"/dev/nvme0n1"})     # n1 is being formatted
+            nv = [" ".join(a) for a, _ in runner.calls if a[0] == "nvme"]
+            self.assertEqual(nv, [], "no nvme command may reach /dev/nvme0 while one namespace is erasing")
+            self.assertEqual(drives.expand_skip(ds, {"/dev/nvme0n1"}), {"/dev/nvme0n1", "/dev/nvme0n2"})
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class DryRunBatchOnImages(unittest.TestCase):
     """Real Job capture/verify on two image files at once, DryRunRunner: nothing may be written."""
 
@@ -424,7 +556,7 @@ class Grouping(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         self.assertEqual([(gid, [d.kname for d in m]) for gid, _t, m in g],
-                         [("nvme", ["nvme0n1"]), ("sata", ["sda", "sdb"]), ("usb", ["sdd", "sdc"])])
+                         [("nvme", ["nvme0n1"]), ("sata", ["sda", "sdb", "sde"]), ("usb", ["sdd", "sdc"])])
 
 
 if __name__ == "__main__":

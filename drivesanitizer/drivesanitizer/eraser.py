@@ -11,7 +11,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from . import __version__
 from . import drives as drives_mod
-from . import probe, protect, verify
+from . import hostinfo, probe, protect, verify
 from .devio import MiB, RawDevice, aligned_buffer
 from .model import Drive, Method, human_size, human_time
 from .protect import Busy, Env
@@ -72,6 +72,7 @@ class Job:
         self.evidence_ok = False
         self.evidence_text = ""
         self.affected: List[Drive] = []
+        self.wipefs: Dict[str, str] = {}      # device -> what the leftover-signature check found
         self.started = datetime.now(timezone.utc)
 
     # -- small helpers ---------------------------------------------------
@@ -431,8 +432,15 @@ class Job:
             if v.passed:       # leftover filesystem / partition signatures also count as failure
                 w = self._run(["wipefs", "--no-act", "--json", d.path])
                 if w.ok and '"offset"' in w.out and '"type"' in w.out:
+                    self.wipefs[d.path] = "signature found: " + w.out.strip()[:300]
                     v = verify.Verdict("failed", "FAILED: a filesystem/partition signature is still present",
                                        v.lines + [w.out.strip()[:300]])
+                elif w.ok:
+                    self.wipefs[d.path] = "no filesystem or partition signature found (wipefs)"
+                else:
+                    self.wipefs[d.path] = f"wipefs could not run (rc {w.rc}): {w.err.strip()[:120]}"
+            else:
+                self.wipefs[d.path] = "not checked (the read-back had already failed)"
             out.append((d.path, v, scan))
         return out
 
@@ -458,14 +466,20 @@ class Job:
             "started_utc": self.started.isoformat(timespec="seconds"),
             "finished_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "level": level, "headline": headline,
-            "drive": {"path": self.drive.path, "model": self.drive.model, "serial": self.drive.serial,
-                      "wwn": self.drive.wwn, "size_bytes": self.drive.size, "transport": self.drive.transport},
+            "drive": {"path": self.drive.path, "kname": self.drive.kname, "model": self.drive.model,
+                      "vendor": self.drive.vendor, "serial": self.drive.serial,
+                      "wwn": self.drive.wwn, "size_bytes": self.drive.size, "transport": self.drive.transport,
+                      "kind": self.drive.kind_label, "rotational": self.drive.rotational,
+                      "removable": self.drive.removable, "logical_sector_bytes": self.drive.logical_sector,
+                      "firmware": str(self.drive.info.get("ata_firmware") or self.drive.info.get("nvme_firmware")
+                                      or "")},
             "method": self.method.to_json(), "options": vars(self.options),
             "evidence": {"drive_reported_success": self.evidence_ok, "text": self.evidence_text},
-            "verification": [{"device": p, "verdict": v.to_json(),
+            "verification": [{"device": p, "verdict": v.to_json(), "wipefs": self.wipefs.get(p, ""),
                               "fingerprint": fps[p].to_json() if p in fps else None,
                               "scan": s.to_json() if s else None} for p, v, s in verdicts],
             "commands": self.cmdlog, "warnings": self.warnings, "caveats": caveats,
+            "host": hostinfo.host_info(),
             "dry_run": not self.runner.allow_raw_writes,
         }
 

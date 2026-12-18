@@ -15,7 +15,7 @@ import queue
 import threading
 import traceback
 from datetime import datetime, timezone
-from typing import Callable, Dict, List, Optional, Type
+from typing import Callable, Dict, List, Optional, Set, Tuple, Type
 
 from . import __version__, erased_registry, verify
 from .eraser import EraseError, Job, Options, save_report
@@ -121,6 +121,63 @@ def plan(items: List[BatchItem]) -> Plan:
     return Plan(items)
 
 
+# ---------------------------------------------------------------------------
+# Session-wide state shared by every batch (several batches may run at the same time)
+# ---------------------------------------------------------------------------
+_CTRL_GUARD = threading.Lock()
+_CTRL_LOCKS: Dict[str, threading.Lock] = {}          # NVMe controller -> lock (global, all batches)
+_USE_LOCK = threading.Lock()
+_IN_USE: Dict[str, Tuple["BatchRunner", str]] = {}   # device path -> (runner, path of the job erasing it)
+
+
+class DriveInUse(Exception):
+    """A batch wanted a drive that another running / queued job already erases."""
+
+    def __init__(self, paths: List[str]):
+        super().__init__("already being erased by another job: " + ", ".join(paths))
+        self.paths = paths
+
+
+def ctrl_lock(ctrl: str) -> threading.Lock:
+    """Namespaces of one NVMe controller never run commands at the same time, across all batches."""
+    with _CTRL_GUARD:
+        return _CTRL_LOCKS.setdefault(ctrl, threading.Lock())
+
+
+def in_use() -> Dict[str, str]:
+    """{device path: 'queued' | 'erasing'} for every drive a running or queued job will erase
+    (including devices its command affects and drives it covers)."""
+    with _USE_LOCK:
+        snap = list(_IN_USE.items())
+    out = {}
+    for path, (br, owner) in snap:
+        out[path] = "queued" if br.stages.get(owner, "queued") == "queued" else "erasing"
+    return out
+
+
+def busy_paths() -> Set[str]:
+    with _USE_LOCK:
+        return set(_IN_USE)
+
+
+def blocked_items(items: List["BatchItem"]) -> List[Tuple["BatchItem", str]]:
+    """Items that cannot start now because their drive (or a device their command erases) is
+    already part of a running / queued job."""
+    busy = in_use()
+    out = []
+    for it in items:
+        hit = next((p for p in [it.path] + _affects(it) if p in busy), None)
+        if hit is not None:
+            out.append((it, f"{hit} is already being erased by another job"
+                            if hit != it.path else "already being erased by another job"))
+    return out
+
+
+def _reset_global_state_for_tests() -> None:
+    with _USE_LOCK:
+        _IN_USE.clear()
+
+
 def is_hw_erase(method: Method, stage: str) -> bool:
     """True while a hardware erase command is running: it cannot be interrupted."""
     return method.kind != "software" and stage in ("erase", "settle")
@@ -170,17 +227,15 @@ class BatchRunner:
         self.summary_file = ""
         self._threads: List[threading.Thread] = []
         self._done = threading.Event()
-        # Namespaces of one NVMe controller never run commands at the same time.
-        self._ctrl_locks: Dict[str, threading.Lock] = {}
+        self.started_flag = False
+        self.number = 0                   # set by JobManager
+        self._claimed: Dict[str, str] = {}    # device path -> owner job path (in the global registry)
         for it in runs:
             job = job_cls(it.drive, it.method, options, env, runner,
                           progress=self._make_progress(it.path), cancel=threading.Event(),
                           report_dir=report_dir)
             self.jobs[it.path] = job
             self.stages[it.path] = "queued"
-            ctrl = it.drive.ctrl_path or str(it.method.params.get("ctrl") or "")
-            if ctrl:
-                self._ctrl_locks.setdefault(ctrl, threading.Lock())
 
     # -- callbacks -----------------------------------------------------
     def _make_progress(self, path: str):
@@ -199,7 +254,39 @@ class BatchRunner:
         self._make_progress(path)(stage, frac, msg)
 
     # -- control -------------------------------------------------------
+    def _wanted(self) -> Dict[str, str]:
+        want: Dict[str, str] = {}
+        for it in self.plan.runs:
+            for p in [it.path] + _affects(it):
+                want.setdefault(p, it.path)
+        for it in self.plan.covered:
+            if it.covered_by in self.jobs:
+                want.setdefault(it.path, it.covered_by)
+        return want
+
+    def claim(self) -> None:
+        """Register every drive this batch will erase, all or nothing. Raises DriveInUse."""
+        want = self._wanted()
+        with _USE_LOCK:
+            taken = sorted(p for p in want if p in _IN_USE and _IN_USE[p][0] is not self)
+            if taken:
+                raise DriveInUse(taken)
+            for p, owner in want.items():
+                _IN_USE[p] = (self, owner)
+            self._claimed = want
+
+    def _release(self, owner: Optional[str] = None) -> None:
+        with _USE_LOCK:
+            for p, o in list(self._claimed.items()):
+                if owner is None or o == owner:
+                    if _IN_USE.get(p, (None,))[0] is self:
+                        del _IN_USE[p]
+                    del self._claimed[p]
+
     def start(self) -> "BatchRunner":
+        """Claims the drives (raises DriveInUse if another job has one of them) and starts."""
+        self.claim()
+        self.started_flag = True
         q: "queue.Queue[BatchItem]" = queue.Queue()
         for it in self.plan.runs:
             q.put(it)
@@ -277,7 +364,7 @@ class BatchRunner:
             self._record(it.path, JobResult(it.path, CANCELLED, error="cancelled before it started"))
             return
         ctrl = it.drive.ctrl_path or str(it.method.params.get("ctrl") or "")
-        lock = self._ctrl_locks.get(ctrl) if ctrl else None
+        lock = ctrl_lock(ctrl) if ctrl else None
         if lock is not None and not lock.acquire(blocking=False):
             self._emit(it.path, "queued", None, f"Waiting: another namespace on {ctrl} is being erased...")
             lock.acquire()
@@ -304,6 +391,7 @@ class BatchRunner:
         with self._lock:
             self.results[path] = res
             self.stages[path] = "finished"
+        self._release(path)              # this drive (and what its command covered) is free again
         if self._done_cb:
             try:
                 self._done_cb(path, res)
@@ -312,6 +400,7 @@ class BatchRunner:
 
     def _finish(self) -> None:
         self.finished_at = datetime.now(timezone.utc)
+        self._release()
         try:
             remember_erased(self)
         except Exception:                               # noqa: BLE001
@@ -354,6 +443,45 @@ def device_view(rep: dict, path: str) -> dict:
     if v is None:
         return rep
     return dict(rep, level=v["verdict"]["level"], headline=v["verdict"]["headline"])
+
+
+class JobManager:
+    """Every batch of the session (running, queued, finished) for the Jobs view."""
+
+    def __init__(self) -> None:
+        self.batches: List[BatchRunner] = []
+        self._n = 0
+
+    def add(self, br: BatchRunner) -> BatchRunner:
+        if not br.number:
+            self._n += 1
+            br.number = self._n
+        self.batches.append(br)
+        return br
+
+    def start(self, br: BatchRunner) -> BatchRunner:
+        """Claim + start; on DriveInUse nothing is added and nothing runs. The batch number is set
+        before the workers start, so progress callbacks can rely on it."""
+        br.number = self._n + 1
+        try:
+            br.start()
+        except DriveInUse:
+            br.number = 0
+            raise
+        self._n = br.number
+        return self.add(br)
+
+    def active_jobs(self) -> int:
+        """Jobs running or still queued, over all batches."""
+        return sum(1 for br in self.batches for p in br.jobs if p not in br.results)
+
+    def any_active(self) -> bool:
+        return any(br.running for br in self.batches)
+
+    def clear_finished(self) -> List[BatchRunner]:
+        gone = [br for br in self.batches if not br.running]
+        self.batches = [br for br in self.batches if br.running]
+        return gone
 
 
 # ---------------------------------------------------------------------------

@@ -1,11 +1,13 @@
-"""Headless GUI smoke test of the batch erase in --demo mode (GTK Broadway).
+"""Headless GUI smoke test in --demo mode (GTK Broadway): batches, concurrent batches, Jobs view.
 
     cd drivesanitizer && PYTHONPATH=. python3 tests/test_gui_batch.py -v
 
 Skips itself when gtk4-broadwayd or PyGObject is missing, so ``unittest discover`` stays green
 on machines without them. Demo mode only: no real drive is ever looked at.
 """
+import hashlib
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -48,8 +50,11 @@ class GuiBatchDemo(unittest.TestCase):
         import gi
         gi.require_version("Gtk", "4.0")
         from gi.repository import Gio, GLib, Gtk
-        from drivesanitizer import demo, erased_registry, gui
+        from drivesanitizer import batch, demo, erased_registry, gui
         erased_registry.clear()                           # RAM-only session memory starts empty
+        batch._reset_global_state_for_tests()
+        demo.DemoJob.pace = 2.0                           # slow enough to start a 2nd batch meanwhile
+        cls.addClassCleanup(setattr, demo.DemoJob, "pace", 1.0)
         cls.Gtk, cls.GLib, cls.gui = Gtk, GLib, gui
         cls.env, cls.runner, cls.tmp = demo.build()
         cls.app = gui.App(cls.env, cls.runner, demo=True, dry_run=False, report_dir=cls.reports,
@@ -104,7 +109,7 @@ class GuiBatchDemo(unittest.TestCase):
     def dialogs(self, cls):
         return [w for w in self.Gtk.Window.list_toplevels() if isinstance(w, cls) and w.get_visible()]
 
-    def list_paths(self):
+    def list_rows(self):
         out, i = [], 0
         while True:
             r = self.win.listbox.get_row_at_index(i)
@@ -113,9 +118,11 @@ class GuiBatchDemo(unittest.TestCase):
             out.append(r)
             i += 1
 
-    def wait_list(self):
-        self.assertTrue(self.wait(lambda: self.win.stack.get_visible_child_name() == "list"
-                                  and len(self.win.row_checks) == 5 and not self.win._scanning, 15))
+    def wait_list(self, page=True):
+        w = self.win
+        if page:
+            w.stack.set_visible_child_name("list")
+        self.assertTrue(self.wait(lambda: len(w.row_checks) == 6 and not w._scanning, 15))
 
     def choose_software_for_sdd(self):
         w = self.win
@@ -127,28 +134,34 @@ class GuiBatchDemo(unittest.TestCase):
         w.method_dd.set_selected(idx + 1)
         self.wait(lambda: False, 0.1)
 
-    def confirm_batch(self, n, erased_before=()):
-        w = self.win
-        w.batch_btn.emit("clicked")
+    def open_batch_dialog(self, trigger):
+        trigger()
         self.assertTrue(self.wait(lambda: self.dialogs(self.gui.BatchConfirmDialog), 3))
-        dlg = self.dialogs(self.gui.BatchConfirmDialog)[0]
-        txt = self.texts_of(dlg)
-        for p in erased_before:
-            self.assertIn(f"{p}: This drive was already erased at", txt)
-        if not erased_before:
-            self.assertNotIn("already erased", txt)
+        return self.dialogs(self.gui.BatchConfirmDialog)[0]
+
+    def confirm(self, dlg, n):
         self.assertEqual(dlg.get_titlebar().get_decoration_layout(), ":close")
         self.assertFalse(dlg.go.get_sensitive())
         self.wait(lambda: False, 3.3)                                    # the 3-second delay
-        self.assertFalse(dlg.go.get_sensitive(), "count not typed yet")
-        dlg.entry.set_text(str(n + 1))
-        self.wait(lambda: False, 0.1)
-        self.assertFalse(dlg.go.get_sensitive(), "wrong count must not enable Erase")
-        dlg.entry.set_text(str(n))
-        self.wait(lambda: False, 0.1)
+        if n >= 2:
+            self.assertFalse(dlg.go.get_sensitive(), "count not typed yet")
+            dlg.entry.set_text(str(n + 1))
+            self.wait(lambda: False, 0.1)
+            self.assertFalse(dlg.go.get_sensitive(), "wrong count must not enable Erase")
+            dlg.entry.set_text(str(n))
+            self.wait(lambda: False, 0.1)
         self.assertTrue(dlg.go.get_sensitive())
+        before = len(self.win.manager.batches)
         dlg.go.emit("clicked")
-        self.assertTrue(self.wait(lambda: w.stack.get_visible_child_name() == "progress", 3))
+        self.assertTrue(self.wait(lambda: len(self.win.manager.batches) == before + 1, 3))
+        return self.win.manager.batches[-1]
+
+    def menu(self, button):
+        w = self.win
+        w.erase_menu.popup()
+        self.wait(lambda: False, 0.2)
+        button.emit("clicked")
+        self.wait(lambda: False, 0.2)
 
     # -- the flow, in order ------------------------------------------------
     def test_1_list_grouping_titlebar_and_checkboxes(self):
@@ -156,15 +169,16 @@ class GuiBatchDemo(unittest.TestCase):
         self.wait_list()
         self.assertEqual(w.header.get_decoration_layout(), ":close")
         self.assertTrue(w.get_resizable())
-        self.assertEqual((w.erased, w.erased_chips), ({}, {}), "nothing erased yet in this session")
+        self.assertIsInstance(w.header.get_title_widget(), self.Gtk.StackSwitcher)
+        self.assertEqual(w.stack.get_page(w.jobs_page).get_title(), "Jobs")
+        self.assertEqual((w.erased, w.erased_chips, w.busy), ({}, {}, {}), "nothing erased / running yet")
         self.assertEqual(w.group_headers, [("nvme", "NVMe"), ("sata", "SATA"), ("usb", "USB")])
-        rows = self.list_paths()
+        rows = self.list_rows()
         self.assertEqual([r.drive.path for r in rows],
-                         ["/dev/nvme0n1", "/dev/sda", "/dev/sdb", "/dev/sdd", "/dev/sdc"])
+                         ["/dev/nvme0n1", "/dev/sda", "/dev/sdb", "/dev/sde", "/dev/sdd", "/dev/sdc"])
         self.assertTrue(self.wait(lambda: rows[0].get_header() is not None, 2))
         heads = [(r.drive.path, r.get_header().gid) for r in rows if r.get_header() is not None]
         self.assertEqual(heads, [("/dev/nvme0n1", "nvme"), ("/dev/sda", "sata"), ("/dev/sdd", "usb")])
-        # protected live stick and frozen disk cannot be ticked
         sdc = w.row_checks["/dev/sdc"]
         self.assertFalse(sdc.get_sensitive())
         self.assertIn("Protected", sdc.get_tooltip_text())
@@ -174,30 +188,31 @@ class GuiBatchDemo(unittest.TestCase):
         self.assertIn("Frozen", w.row_checks["/dev/sdb"].get_tooltip_text())
         self.assertFalse(w.row_checks["/dev/sdd"].get_sensitive())       # no method chosen yet
         self.assertFalse(w.batch_btn.get_sensitive())
+        self.assertFalse(w.menu_erase_sel.get_sensitive())
+        self.assertIn("(3)", w.menu_erase_all.get_label())
 
     def test_2_select_and_survive_refresh(self):
         w = self.win
         self.wait_list()
         w.select_ready_btn.emit("clicked")
-        self.assertEqual(w.checked, {"/dev/nvme0n1", "/dev/sda"})
-        w.select_none_btn.emit("clicked")
+        self.assertEqual(w.checked, {"/dev/nvme0n1", "/dev/sda", "/dev/sde"})
+        self.menu(w.menu_select_none)
         self.assertEqual(w.checked, set())
         w.group_buttons["sata"].emit("clicked")                          # per-group "Select ready"
-        self.assertEqual(w.checked, {"/dev/sda"})
-        w.select_ready_btn.emit("clicked")
+        self.assertEqual(w.checked, {"/dev/sda", "/dev/sde"})
+        self.menu(w.menu_select_ready)
         self.choose_software_for_sdd()
         self.assertTrue(w.row_checks["/dev/sdd"].get_sensitive(), "picking a method makes it checkable")
         w.row_checks["/dev/sdd"].set_active(True)
-        self.assertEqual(w.checked, {"/dev/nvme0n1", "/dev/sda", "/dev/sdd"})
-        self.assertIn("3 selected", w.batch_btn.get_label())
+        self.assertEqual(w.checked, {"/dev/nvme0n1", "/dev/sda", "/dev/sde", "/dev/sdd"})
+        self.assertIn("4 selected", w.batch_btn.get_label())
+        self.assertIn("4 selected", w.menu_erase_sel.get_label())
         w.refresh(force=True)
         self.assertTrue(self.wait(lambda: not w._scanning, 10))
         self.wait(lambda: False, 0.3)
-        self.assertEqual(w.checked, {"/dev/nvme0n1", "/dev/sda", "/dev/sdd"})
-        self.assertTrue(w.row_checks["/dev/sdd"].get_active())
+        self.assertEqual(w.checked, {"/dev/nvme0n1", "/dev/sda", "/dev/sde", "/dev/sdd"})
         self.assertEqual(w.method_choice.get("/dev/sdd"), "software-zero")
-        # the single-drive button still opens the single confirmation
-        w.listbox.select_row(w.rows["/dev/sda"])
+        w.listbox.select_row(w.rows["/dev/sda"])                         # single-drive button
         self.wait(lambda: False, 0.2)
         w.erase_btn.emit("clicked")
         self.assertTrue(self.wait(lambda: self.dialogs(self.gui.ConfirmDialog), 3))
@@ -207,74 +222,209 @@ class GuiBatchDemo(unittest.TestCase):
         dlg.close()
         self.assertTrue(self.wait(lambda: not self.dialogs(self.gui.ConfirmDialog), 3))
 
-    def test_3_parallel_batch_runs_to_result(self):
+    def test_3_two_batches_at_the_same_time_list_stays_usable(self):
         w = self.win
-        self.confirm_batch(3)
-        self.assertEqual(set(w.cards), {"/dev/nvme0n1", "/dev/sda", "/dev/sdd"})
-        for path, card in w.cards.items():
-            self.assertEqual(card.method_lbl.get_text(),
-                             self.gui.method_text(card.method, path)[0])
-            self.assertTrue(card.method_lbl.get_text())
-        self.assertIn("Software overwrite", w.cards["/dev/sdd"].method_lbl.get_text())
-        self.assertIn("Sanitize", w.cards["/dev/nvme0n1"].method_lbl.get_text())
-        self.assertFalse(w.refresh_btn.get_sensitive())
-        self.assertIn("0 of 3", w.p_count.get_text())
+        self.wait_list()
+        w.select_none_btn.emit("clicked")
+        w.row_checks["/dev/nvme0n1"].set_active(True)
+        w.row_checks["/dev/sda"].set_active(True)
+        b1 = self.confirm(self.open_batch_dialog(lambda: w.batch_btn.emit("clicked")), 2)
+        self.assertEqual(w.stack.get_visible_child_name(), "jobs")
+        self.assertEqual(set(w.cards), {(b1.number, "/dev/nvme0n1"), (b1.number, "/dev/sda")})
+        for (_n, path), card in w.cards.items():
+            self.assertEqual(card.method_lbl.get_text(), self.gui.method_text(card.method, path)[0])
+        self.assertIn("Sanitize", w.cards[(b1.number, "/dev/nvme0n1")].method_lbl.get_text())
+        self.assertTrue(self.wait(lambda: "running" in w.stack.get_page(w.jobs_page).get_title(), 2))
+
+        # --- while batch 1 runs, the drive list stays usable and refreshable
+        w.stack.set_visible_child_name("list")
+        self.assertTrue(w.refresh_btn.get_sensitive())
+        self.wait(lambda: not w._scanning, 5)
+        mark = len(self.runner.calls)
+        w.refresh(force=True)
+        self.assertTrue(self.wait(lambda: not w._scanning, 15), "refresh must work while jobs run")
+        probes = [" ".join(a) for a, _ in self.runner.calls[mark:] if a[0] in ("hdparm", "nvme", "sg_opcodes")]
+        self.assertTrue(any("/dev/sde" in p for p in probes), "other drives are still probed")
+        self.assertFalse([p for p in probes if "/dev/sda" in p or "nvme0" in p],
+                         "a drive that is being erased must never be probed")
+        for p in ("/dev/nvme0n1", "/dev/sda"):
+            self.assertIn(w.busy.get(p), ("erasing", "queued"))
+            self.assertTrue(w.busy_chips[p].get_visible())
+            self.assertIn(w.busy_chips[p].get_text(), ("ERASING", "QUEUED"))
+            self.assertFalse(w.row_checks[p].get_sensitive(), "a running drive cannot be ticked")
+            w.row_checks[p].set_active(True)
+            self.assertNotIn(p, w.checked)
+        self.assertEqual(w.rows["/dev/sda"].drive.title, "CT1000MX500SSD1", "last known entry is kept")
+        w.listbox.select_row(w.rows["/dev/sda"])
+        self.wait(lambda: False, 0.2)
+        self.assertIn("being erased right now", self.texts_of(w.detail))
+        w.listbox.select_row(w.rows["/dev/sdb"])                         # frozen: Unfreeze must be off
+        self.wait(lambda: False, 0.2)
+        self.assertIsNotNone(w.unfreeze_btn)
+        self.assertFalse(w.unfreeze_btn.get_sensitive())
+
+        # --- "Erase all ready" lists the running drives as unavailable
+        self.menu(w.menu_erase_all)
+        self.assertTrue(self.wait(lambda: self.dialogs(self.gui.BatchConfirmDialog), 3))
+        dlg = self.dialogs(self.gui.BatchConfirmDialog)[0]
+        txt = self.texts_of(dlg)
+        self.assertIn("Not available: already being erased by another job", txt)
+        self.assertIn("/dev/nvme0n1 (Samsung SSD 990 PRO 2TB)", txt)
+        self.assertIsNone(dlg.entry, "only one drive (sde) is left, no count to type")
+        dlg.close()
+        self.wait(lambda: not self.dialogs(self.gui.BatchConfirmDialog), 3)
+
+        # --- a second batch with other drives, started from the Erase menu
+        self.choose_software_for_sdd()
+        w.row_checks["/dev/sde"].set_active(True)
+        w.row_checks["/dev/sdd"].set_active(True)
+        self.assertEqual(w.checked, {"/dev/sde", "/dev/sdd"})
+        b2 = self.confirm(self.open_batch_dialog(lambda: self.menu(w.menu_erase_sel)), 2)
+        self.assertTrue(b1.running and b2.running, "both batches run at the same time")
+        self.assertEqual(w.manager.active_jobs(), 4)
+        self.assertEqual(set(w.sections), {b1.number, b2.number})
+        # starting a drive that is already being erased is refused (race-safe check in _start)
+        from drivesanitizer.batch import BatchItem, plan
+        d = w.rows["/dev/sde"].drive
+        w._start(plan([BatchItem(d, d.recommended)]), w.options(), None)
+        self.assertEqual(len(w.manager.batches), 2)
+        self.assertIn("Not started", w.p_msg.get_text())
         w.close()                                                        # blocked while jobs run
         self.wait(lambda: False, 0.2)
         self.assertTrue(w.get_visible())
         self.assertIn("erase is running", w.p_msg.get_text())
-        self.assertTrue(self.wait(lambda: w.stack.get_visible_child_name() == "result", 60))
-        self.assertEqual(set(w.result_rows), {"/dev/nvme0n1", "/dev/sda", "/dev/sdd"})
-        self.assertIn("3", w.r_head.get_text())
-        self.assertIn("nothing was erased", w.r_head.get_text())
-        self.assertEqual(w.again_btn.get_label(), "Erase more drives")
-        self.assertTrue(w.batch.summary_file and os.path.exists(w.batch.summary_file))
-        self.assertTrue(os.path.basename(w.batch.summary_file).startswith("batch_"))
-        self.assertTrue(w.refresh_btn.get_sensitive())
-        self.assertEqual(self.runner.destructive_calls(), [], "demo mode must never run a destructive command")
-        # the list is refreshed right away and knows which drives were erased
-        self.assertTrue(self.wait(lambda: set(w.erased) == {"/dev/nvme0n1", "/dev/sda", "/dev/sdd"}, 10),
-                        sorted(w.erased))
 
-    def test_4_one_at_a_time_and_cancel_all(self):
+        self.assertTrue(self.wait(lambda: not w.manager.any_active(), 90))
+        for br in (b1, b2):
+            sec = w.sections[br.number]
+            self.assertIsNotNone(sec.headline)
+            self.assertIn("DEMO: nothing was erased (2 drives simulated)", sec.headline.get_text())
+            self.assertTrue(br.summary_file and os.path.exists(br.summary_file))
+        for card in w.cards.values():
+            self.assertTrue(card.finished and card.result is not None)
+        self.assertEqual(w.stack.get_page(w.jobs_page).get_title(), "Jobs")
+        self.assertTrue(self.wait(lambda: set(w.erased) == {"/dev/nvme0n1", "/dev/sda", "/dev/sde", "/dev/sdd"}
+                                  and not w.busy, 15), sorted(w.erased))
+        self.assertEqual(self.runner.destructive_calls(), [], "demo mode must never run a destructive command")
+        self.assertTrue(w.unfreeze_btn is None or w.unfreeze_btn.get_sensitive())
+
+    def test_3b_certificates_from_finished_jobs(self):
+        from drivesanitizer import certificate, certsave
+        if certificate.available():
+            self.skipTest(certificate.available())
         w = self.win
-        w.again_btn.emit("clicked")
+        # drives erased in this session are refused as a certificate target, even once re-formatted
+        blocked = w._blocked_disks()
+        self.assertIn("erased in this session", blocked.get("sda", ""))
+        self.assertIn("protected", blocked.get("sdc", ""))
+        w.stack.set_visible_child_name("jobs")
+        b1 = w.manager.batches[0]
+        card = w.cards[(b1.number, "/dev/sda")]
+        self.assertIsNotNone(card.save_btn, "finished, certifiable card offers 'Save certificate'")
+        sec = w.sections[b1.number]
+        self.assertIsNotNone(sec.save_all_btn)
+        target = tempfile.mkdtemp(prefix="ds-gui-certs-")
+        self.addCleanup(shutil.rmtree, target, True)
+        folder_requests = []
+        w._ask_folder = lambda cb: (folder_requests.append(cb), cb(target))
+
+        # 1) the REAL location check refuses a temp folder (it is not a drive under /run/media etc.)
+        card.save_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: self.dialogs(self.gui.OperatorDialog), 3))
+        dlg = self.dialogs(self.gui.OperatorDialog)[0]
+        self.assertEqual(set(dlg.entries), {"name", "organisation", "customer_reference", "location", "witness", "note"})
+        self.assertEqual(set(dlg.asset_entries), {"/dev/sda"})
+        self.assertEqual(dlg.get_titlebar().get_decoration_layout(), ":close")
+        dlg.entries["name"].set_text("Ann Operator")
+        dlg.entries["organisation"].set_text("ACME Recycling")
+        dlg.asset_entries["/dev/sda"].set_text("INV-0042")
+        w.last_cert_result = None
+        dlg.ok_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: w.last_cert_result is not None, 10))
+        saved, err = w.last_cert_result
+        self.assertIsNone(saved)
+        self.assertTrue(err)
+        self.assertEqual(os.listdir(target), [], "a refused location gets no files")
+        for dl in self.dialogs(self.gui.InfoDialog):
+            dl.close()
+
+        # 2) with a fake mount table that makes the temp folder a writable USB-stick partition
+        parent = os.path.dirname(target) + "/"
+        fake = f"22 1 0:21 / / rw - overlay airootfs rw\n99 22 8:17 / {target} rw,relatime - vfat /dev/sdx1 rw\n"
+        w.cert_location_check = lambda f: certsave.check_location(f, fake, allowed_prefixes=(parent,))
+        self.addCleanup(setattr, w, "cert_location_check", None)
+        card.save_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: self.dialogs(self.gui.OperatorDialog), 3))
+        dlg = self.dialogs(self.gui.OperatorDialog)[0]
+        self.assertEqual(dlg.entries["name"].get_text(), "Ann Operator", "remembered for the session (RAM)")
+        self.assertEqual(dlg.asset_entries["/dev/sda"].get_text(), "INV-0042")
+        w.last_cert_result = None
+        dlg.ok_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: w.last_cert_result is not None, 20))
+        saved, err = w.last_cert_result
+        self.assertEqual(err, "")
+        names = sorted(os.path.basename(p) for p, _h in saved)
+        self.assertEqual(len(names), 2)
+        self.assertTrue(names[0].endswith(".json") and names[1].endswith(".pdf"))
+        jpath = next(p for p, _h in saved if p.endswith(".json"))
+        with open(jpath, "rb") as f:
+            raw = f.read()
+        rec = json.loads(raw)
+        self.assertEqual(rec["operator"]["asset_tag"], "INV-0042")
+        self.assertEqual(rec["drive"]["device_path"], "/dev/sda")
+        self.assertTrue(rec["certificate"]["demo"] and not rec["certificate"]["valid"])
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), dict(saved)[jpath])
+        self.assertTrue(self.wait(lambda: self.dialogs(self.gui.InfoDialog), 3))
+        self.assertIn("verified", self.texts_of(self.dialogs(self.gui.InfoDialog)[0]))
+        for dl in self.dialogs(self.gui.InfoDialog):
+            dl.close()
+
+        # 3) "Save all certificates" for the batch: one PDF + JSON per drive and a combined PDF
+        sec.save_all_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: self.dialogs(self.gui.OperatorDialog), 3))
+        dlg = self.dialogs(self.gui.OperatorDialog)[0]
+        self.assertEqual(set(dlg.asset_entries), {"/dev/nvme0n1", "/dev/sda"})
+        w.last_cert_result = None
+        dlg.ok_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: w.last_cert_result is not None, 30))
+        saved, err = w.last_cert_result
+        self.assertEqual(err, "")
+        names = [os.path.basename(p) for p, _h in saved]
+        self.assertEqual(len(names), 5, names)
+        self.assertTrue(any(n.startswith("certificates_batch") for n in names))
+        self.assertTrue(any(n.endswith("-2.pdf") for n in names), "sda saved again: no overwrite, -2 suffix")
+        for dl in self.dialogs(self.gui.InfoDialog):
+            dl.close()
+
+    def test_4_erased_info_cancel_all_and_clear(self):
+        w = self.win
         self.wait_list()
-        self.assertEqual(w.checked, set(), "erased drives are not ticked again automatically")
-        # session memory: ERASED chip + detail box on the erased drives only, marked as demo
-        self.assertEqual(set(w.erased_chips), {"/dev/nvme0n1", "/dev/sda", "/dev/sdd"})
-        for p, c in w.erased_chips.items():
+        self.assertEqual(set(w.erased_chips), {"/dev/nvme0n1", "/dev/sda", "/dev/sde", "/dev/sdd"})
+        for c in w.erased_chips.values():
             self.assertRegex(c.get_text(), r"^ERASED \d\d:\d\d \u00b7 DEMO$")
-            self.assertIn("DEMO", c.get_tooltip_text())
         self.assertFalse(w.rows["/dev/sda"].drive.parts, "the demo drive now looks empty")
-        row_txt = self.texts_of(w.rows["/dev/sda"])
-        self.assertTrue(row_txt.startswith("CT1000MX500SSD1\n1.0 TB \u00b7 SATA SSD \u00b7 /dev/sda"), row_txt)
-        w.listbox.select_row(w.rows["/dev/sdb"])
-        self.wait(lambda: False, 0.2)
-        self.assertNotIn("Erased earlier", self.texts_of(w.detail))
         w.listbox.select_row(w.rows["/dev/sda"])
         self.wait(lambda: False, 0.2)
-        det = self.texts_of(w.detail)
-        self.assertIn("Erased earlier in this session (DEMO)", det)
-        self.assertIn("Sanitize: Crypto Scramble", det)
-        self.assertIn("Report: ", det)
+        self.assertIn("Erased earlier in this session (DEMO)", self.texts_of(w.detail))
         self.assertTrue(w.row_checks["/dev/sda"].get_sensitive(), "an erased drive can be erased again")
-        w.erase_btn.emit("clicked")                                      # single confirm warns too
-        self.assertTrue(self.wait(lambda: self.dialogs(self.gui.ConfirmDialog), 3))
-        dlg = self.dialogs(self.gui.ConfirmDialog)[0]
-        self.assertIn("This drive was already erased at", self.texts_of(dlg))
-        dlg.close()
-        self.assertTrue(self.wait(lambda: not self.dialogs(self.gui.ConfirmDialog), 3))
+        w.select_none_btn.emit("clicked")
         w.row_checks["/dev/sda"].set_active(True)
-        w.row_checks["/dev/sdd"].set_active(True)                        # software method still remembered
+        w.row_checks["/dev/sdd"].set_active(True)
         w.ser_rb.set_active(True)
-        self.confirm_batch(2, erased_before=("/dev/sda", "/dev/sdd"))
-        self.assertIn("one at a time", w.p_title.get_text())
-        w.cancel_all_btn.emit("clicked")
-        self.assertTrue(self.wait(lambda: w.stack.get_visible_child_name() == "result", 30))
-        self.assertEqual(set(w.result_rows), {"/dev/sda", "/dev/sdd"})
-        self.assertIn("2 cancelled", w.r_head.get_text())
-        self.assertIn("before it started", w.batch.results["/dev/sdd"].error)
+        dlg = self.open_batch_dialog(lambda: w.batch_btn.emit("clicked"))
+        txt = self.texts_of(dlg)
+        self.assertIn("/dev/sda: This drive was already erased at", txt)
+        b3 = self.confirm(dlg, 2)
+        self.assertEqual(b3.max_parallel, 1)
+        w.sections[b3.number].cancel_all_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: not b3.running, 30))
+        self.wait(lambda: False, 0.3)
+        self.assertEqual({r.status for r in b3.results.values()}, {"cancelled"})
+        self.assertIn("2 cancelled", w.sections[b3.number].headline.get_text())
+        w.clear_btn.emit("clicked")
+        self.assertEqual(w.sections, {})
+        self.assertEqual(w.cards, {})
+        self.assertEqual(w.manager.batches, [])
 
     def test_5_overlap_confirm_shows_red_box(self):
         from drivesanitizer.batch import BatchItem, plan
@@ -288,17 +438,7 @@ class GuiBatchDemo(unittest.TestCase):
         dlg = self.gui.BatchConfirmDialog(self.win, p, Options(), True, lambda: None, True, False)
         dlg.present()
         self.wait(lambda: False, 0.3)
-        texts = []
-
-        def walk(w):
-            if isinstance(w, self.Gtk.Label):
-                texts.append(w.get_text())
-            c = w.get_first_child()
-            while c is not None:
-                walk(c)
-                c = c.get_next_sibling()
-        walk(dlg)
-        joined = "\n".join(texts)
+        joined = self.texts_of(dlg)
         self.assertIn("Devices erased additionally", joined)
         self.assertIn("/dev/nvme0n3 is NOT selected but WILL BE ERASED", joined)
         self.assertIn("covered by /dev/nvme0n1", joined)
