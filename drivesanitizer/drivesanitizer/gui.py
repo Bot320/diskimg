@@ -8,6 +8,7 @@ import shutil
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import gi
@@ -24,7 +25,8 @@ from .demo import DemoJob  # noqa: E402
 from . import eraser  # noqa: E402
 from .eraser import Job, Options, unfreeze  # noqa: E402
 from .model import Drive, Method, human_size, human_time  # noqa: E402
-from . import certificate, certsave  # noqa: E402
+from . import certificate, certsave, portal, reports, volumes  # noqa: E402
+from . import demo as demo_mod  # noqa: E402
 from .protect import Env  # noqa: E402
 from .protect import Mount as ProtectMount  # noqa: E402
 from .util import Runner  # noqa: E402
@@ -64,6 +66,7 @@ CSS = b"""
 .batchbar { padding: 8px 12px; border-top: 1px solid #d0d0d0; }
 """
 
+CertEntry = Tuple[Optional[Drive], Optional[Drive], dict]   # (drive for the dialog, drive for the data, report)
 BUSY_CHIP = {"erasing": ("ERASING", "chip-warn"), "queued": ("QUEUED", "chip-mute")}
 CERTIFIABLE = ("proven-empty", "verified", "unverified")
 STATE_CHIP = {
@@ -194,7 +197,8 @@ def erased_chip(e: "erased.Entry") -> Gtk.Label:
     else:
         c = chip(f"ERASED, NOT VERIFIED{demo}", "chip-mute")
     c.set_tooltip_text(f"Erased earlier in this session ({e.time_text}) with {e.method_label}: {e.headline}"
-                       + (" (DEMO: nothing was really erased)" if e.demo else ""))
+                       + (" (DEMO: nothing was really erased)" if e.demo else "")
+                       + (" \u2013 from an earlier run of this app" if e.earlier_run else ""))
     return c
 
 
@@ -205,6 +209,8 @@ def erased_lines(e: "erased.Entry") -> List[str]:
         lines.append(f"Report: {e.report_file}")
     if e.demo:
         lines.insert(0, "DEMO: nothing was really erased; this only shows how the information looks.")
+    if e.earlier_run:
+        lines.insert(0, "From an earlier run of this app (saved report); the drive still looks erased.")
     return lines
 
 
@@ -586,6 +592,14 @@ class MainWindow(Gtk.ApplicationWindow):
         self.last_cert_result: Optional[Tuple[Optional[List[Tuple[str, str]]], str]] = None
         # tests may replace the location check (fake mount layout); None = the real one
         self.cert_location_check: Optional[Callable[[str], Optional[str]]] = None
+        # volumes for the 'This PC' fallback picker / safely remove: the real system, or demo fakes
+        self.vol_runner: Runner = runner if demo else Runner()
+        self.mnt_base = demo_mod.media_root(env) if demo else "/mnt"
+        self.last_info_dialog: Optional["InfoDialog"] = None
+        self.session_report_files: Set[str] = set()
+        self.earlier: List["reports.SavedReport"] = []
+        self.earlier_loading = False
+        self._choosing = False                          # a file chooser / picker is open
 
         self.header = close_only_headerbar()
         self.refresh_btn = Gtk.Button(label="Refresh")
@@ -612,6 +626,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self.header.pack_end(self._build_erase_menu())
 
         self.connect("close-request", self._on_close)
+        # reports of earlier runs (this boot): Jobs view + the session's erased info
+        self.load_earlier(restore=True)
         if not demo and hasattr(os, "geteuid") and os.geteuid() != 0:
             self._show_root_banner()
         GLib.idle_add(lambda: (self.refresh(force=True), False)[1])
@@ -1305,6 +1321,12 @@ class MainWindow(Gtk.ApplicationWindow):
         self.jobs_box = vbox(18)
         self.jobs_empty = label("No erase has been started yet. Pick drives on the Drives page.", "sub")
         self.jobs_box.append(self.jobs_empty)
+        # finished erases of earlier runs of the app (their reports are still on disk)
+        self.earlier_exp = Gtk.Expander(label="Earlier erases (from saved reports)")
+        self.earlier_box = vbox(6)
+        self.earlier_box.set_margin_top(6)
+        self.earlier_exp.set_child(self.earlier_box)
+        self.jobs_box.append(self.earlier_exp)
         sc.set_child(self.jobs_box)
         page.append(sc)
         self.p_msg = label("", "sub")
@@ -1401,7 +1423,97 @@ class MainWindow(Gtk.ApplicationWindow):
             return True
         return False
 
+    # ---------------------------------------------------------------- earlier erases (saved reports)
+    def load_earlier(self, restore: bool = False) -> None:
+        """Scan the report folders off the main thread (slow media, many files), then show them."""
+        if self.earlier_loading:
+            return
+        self.earlier_loading = True
+        dirs, demo, exclude = eraser.report_dirs(self.report_dir), self.demo, set(self.session_report_files)
+
+        def work() -> None:
+            n = 0
+            try:
+                found = reports.scan(dirs, demo=demo, exclude=exclude)
+            except Exception:                           # noqa: BLE001 - a bad folder must not stop the app
+                log.exception("scanning saved reports failed")
+                found = []
+            if restore:
+                try:
+                    n = reports.restore_erased(found, since=reports.boot_time())
+                except Exception:                       # noqa: BLE001
+                    log.exception("restoring the erased info failed")
+            GLib.idle_add(done, found, n)
+
+        def done(found: List["reports.SavedReport"], n: int) -> bool:
+            self.earlier = found
+            self.earlier_loading = False
+            self._render_earlier()
+            if n:
+                log.info("restored the erased info of %d drive(s) from saved reports", n)
+                self.refresh(force=True)                # show their ERASED chips
+            return False
+        threading.Thread(target=work, daemon=True).start()
+
+    def _render_earlier(self) -> None:
+        clear(self.earlier_box)
+        self.earlier_checks: Dict[str, Gtk.CheckButton] = {}
+        self.earlier_rows: Dict[str, Gtk.Widget] = {}
+        n = len(self.earlier)
+        self.earlier_exp.set_label(f"Earlier erases (from saved reports): {n}")
+        top = hbox(8)
+        dirs = [d for d in eraser.report_dirs(self.report_dir) if os.path.isdir(d)]
+        info = label("Finished erases of earlier runs of this app, read from the report folders ("
+                     + ", ".join(dirs) + "). Their certificates can still be saved.", "sub")
+        info.set_hexpand(True)
+        top.append(info)
+        self.earlier_reload_btn = Gtk.Button(label="Reload")
+        self.earlier_reload_btn.connect("clicked", lambda *_: self.load_earlier())
+        top.append(self.earlier_reload_btn)
+        self.earlier_save_btn = Gtk.Button(label="Save selected certificates\u2026")
+        self.earlier_save_btn.connect("clicked", lambda *_: self._save_earlier(
+            [sr for sr in self.earlier if sr.file in self.earlier_checks and self.earlier_checks[sr.file].get_active()]))
+        top.append(self.earlier_save_btn)
+        self.earlier_box.append(top)
+        if not self.earlier:
+            self.earlier_box.append(label("None found.", "sub"))
+        for sr in self.earlier:
+            row = hbox(10)
+            row.set_margin_start(4)
+            cb = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+            cb.set_sensitive(sr.certifiable)
+            cb.set_tooltip_text("Include in 'Save selected certificates'" if sr.certifiable
+                                else "No certificate: the erase did not succeed")
+            self.earlier_checks[sr.file] = cb
+            row.append(cb)
+            style = LEVEL_STYLE.get(sr.level, "warn")
+            t = vbox(2)
+            t.set_hexpand(True)
+            t.append(label(ICON[style] + sr.title, f"text-{style}", wrap=False))
+            t.append(label(f"serial {sr.drive.get('serial') or 'n/a'}  \u00b7  {sr.report.get('headline', '')}  "
+                           f"\u00b7  finished {sr.finished.astimezone().strftime('%Y-%m-%d %H:%M')}"
+                           + ("  \u00b7  DEMO" if sr.report.get("demo") else ""), "sub"))
+            row.append(t)
+            if sr.certifiable:
+                b = Gtk.Button(label="Save certificate\u2026", valign=Gtk.Align.CENTER)
+                b.connect("clicked", lambda *_a, sr=sr: self._save_earlier([sr]))
+                row.append(b)
+            self.earlier_box.append(row)
+            self.earlier_rows[sr.file] = row
+
+    def _save_earlier(self, items: List["reports.SavedReport"]) -> None:
+        items = [sr for sr in items if sr.certifiable]
+        if not items:
+            self._message("Tick at least one earlier erase that succeeded.")
+            return
+        entries: List[CertEntry] = [(reports.drive_from_report(sr.report), None, sr.report) for sr in items]
+        self._save_entries(entries, "certificates_earlier_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+
     def _finish_batch(self, br: BatchRunner) -> bool:
+        for it in br.plan.items:                       # live results are not "earlier erases"
+            rep = br.result_for(it).report
+            if rep and rep.get("report_file"):
+                self.session_report_files.add(rep["report_file"])
         if self._flush_id and not self.manager.any_active():
             GLib.source_remove(self._flush_id)
             self._flush_id = 0
@@ -1428,7 +1540,7 @@ class MainWindow(Gtk.ApplicationWindow):
             if sec is not None and sec.box.get_parent() is not None:
                 self.jobs_box.remove(sec.box)
         if not self.sections and self.jobs_empty.get_parent() is None:
-            self.jobs_box.append(self.jobs_empty)
+            self.jobs_box.prepend(self.jobs_empty)
         self.p_note.set_visible(False)
         self._update_jobs_header()
 
@@ -1439,56 +1551,76 @@ class MainWindow(Gtk.ApplicationWindow):
             self._save_certificates(sec.br, [card.item])
 
     def _save_certificates(self, br: BatchRunner, items: List[BatchItem]) -> None:
-        """Operator dialog (once per batch) -> folder chooser -> validate -> render + write off the
-        main thread -> show the verified paths."""
+        entries: List[CertEntry] = []
+        for it in items:
+            r = br.result_for(it)
+            if r.report is not None and r.report.get("level") in CERTIFIABLE:
+                entries.append((it.drive, it.drive, r.report))
+        self._save_entries(entries, f"certificates_batch{br.number}_{br.started.strftime('%Y%m%dT%H%M%SZ')}")
+
+    def _save_entries(self, entries: List["CertEntry"], combined_name: str) -> None:
+        """Operator dialog (once) -> choose a folder (Nautilus via the portal, or the built-in
+        'This PC' picker) -> validate -> render + write off the main thread -> verified paths +
+        'Safely remove'."""
         missing = certificate.available()
         if missing:
             self._message(missing)
             return
-        entries = []
-        for it in items:
-            r = br.result_for(it)
-            if r.report is not None and r.report.get("level") in CERTIFIABLE:
-                entries.append((it, r.report))
         if not entries:
             self._message("No certificate: only verified or completed erases get one.")
             return
+        if self._choosing:
+            self._message("A file chooser is already open; finish or close it first.")
+            return
 
         def on_ok(op: Dict[str, str], tags: Dict[str, str]) -> None:
-            self._ask_folder(lambda folder: self._write_certificates(folder, br, entries, op, tags))
+            self._choose_folder(lambda folder, ctx: self._write_certificates(
+                folder, entries, op, tags, combined_name, ctx))
 
-        OperatorDialog(self, [it.drive for it, _r in entries], on_ok).present()
+        OperatorDialog(self, [e[0] for e in entries], on_ok).present()
 
-    def _ask_folder(self, callback: Callable[[str], None]) -> None:
-        start = next((p for p in ("/run/media", "/media", "/mnt") if os.path.isdir(p)), None)
-        if hasattr(Gtk, "FileDialog"):                         # GTK 4.10+
-            fd = Gtk.FileDialog(title="Choose a folder on a USB stick or another drive", modal=True)
-            if start:
-                fd.set_initial_folder(Gio.File.new_for_path(start))
+    def _mounted_now(self) -> Set[str]:
+        try:
+            return {v.path for d in volumes.list_volumes(self.vol_runner) for v in d.volumes if v.mounted}
+        except Exception:                               # noqa: BLE001
+            return set()
 
-            def done(dlg, res) -> None:
-                try:
-                    f = dlg.select_folder_finish(res)
-                except GLib.Error:
-                    return                                      # cancelled
-                if f is not None and f.get_path():
-                    callback(f.get_path())
-            fd.select_folder(self, None, done)
+    def _choose_folder(self, callback: Callable[[str, dict], None]) -> None:
+        """The desktop's file chooser (Nautilus on the rescue ISO: "Other Locations" lists every drive
+        and mounts it on a click), shown by a helper running as the desktop user; if that is not
+        possible, the built-in 'This PC' picker."""
+        if self._choosing:
             return
-        chooser = Gtk.FileChooserNative.new("Choose a folder on a USB stick or another drive", self,
-                                            Gtk.FileChooserAction.SELECT_FOLDER, "Select", "Cancel")
-        if start:
-            try:
-                chooser.set_current_folder(Gio.File.new_for_path(start))
-            except GLib.Error:
-                pass
+        self._choosing = True
+        ctx: dict = {"before": set()}                   # to tell later what was mounted for this save
+        use_portal = portal.usable()
+        if use_portal:
+            self._message("Opening the file chooser\u2026 (Other Locations lists every drive; a click opens it)")
 
-        def resp(dlg, rid) -> None:
-            if rid == Gtk.ResponseType.ACCEPT and dlg.get_file() is not None:
-                callback(dlg.get_file().get_path())
-        chooser.connect("response", resp)
-        self._chooser = chooser                                 # keep a reference while it is open
-        chooser.show()
+        def picker() -> None:
+            pk = VolumePicker(self, lambda folder: callback(folder, ctx),
+                              on_closed=lambda: setattr(self, "_choosing", False))
+            pk.present()
+
+        def work() -> None:
+            ctx["before"] = self._mounted_now()        # lsblk: not on the main thread
+            res = portal.pick_folder("Choose a folder on a USB stick or another drive for the certificates") \
+                if use_portal else {"error": "no portal"}
+            GLib.idle_add(done, res)
+
+        def done(res: dict) -> bool:
+            if res.get("path"):
+                self._choosing = False
+                callback(res["path"], ctx)
+            elif res.get("cancelled"):
+                self._choosing = False
+                self._message("No folder chosen; nothing was saved.")
+            else:
+                if use_portal:
+                    log.info("portal file chooser not usable (%s); using the built-in picker", res.get("error"))
+                picker()
+            return False
+        threading.Thread(target=work, daemon=True).start()
 
     def _blocked_disks(self) -> Dict[str, str]:
         out: Dict[str, str] = {}
@@ -1502,18 +1634,25 @@ class MainWindow(Gtk.ApplicationWindow):
         return out
 
     def check_cert_location(self, folder: str) -> Optional[str]:
+        if self.demo and demo_mod.is_demo_media(self.env, folder):
+            return certsave.check_location(folder, demo_mod.demo_mountinfo(self.env),
+                                           allowed_prefixes=(demo_mod.media_root(self.env) + "/",),
+                                           allowed_exact=())
         blocked = self._blocked_disks()
 
         def disks_of(m: certsave.MountEntry) -> Set[str]:
             return self.env.mount_disks(ProtectMount(m.mountpoint, m.fstype, m.source, m.major, m.minor))
         return certsave.check_location(folder, disks_of=disks_of, blocked=blocked)
 
-    def _write_certificates(self, folder: str, br: BatchRunner, entries: List[Tuple[BatchItem, dict]],
-                            op: Dict[str, str], tags: Dict[str, str]) -> None:
-        check = self.cert_location_check or self.check_cert_location
-        err = check(folder)
+    def _location_check(self) -> Callable[[str], Optional[str]]:
+        return self.cert_location_check or self.check_cert_location
+
+    def _write_certificates(self, folder: str, entries: List["CertEntry"], op: Dict[str, str],
+                            tags: Dict[str, str], combined_name: str, ctx: Optional[dict] = None) -> None:
+        ctx = ctx or {"before": set()}
+        err = self._location_check()(folder)            # the final gate, whatever chose the folder
         if err:
-            self._cert_done(None, err)
+            self._cert_done(None, err, None, False)
             return
         self._message("Saving certificates…")
         demo = self.demo
@@ -1523,9 +1662,10 @@ class MainWindow(Gtk.ApplicationWindow):
                 layout = certificate.load_layout()
                 saved: List[Tuple[str, str]] = []
                 all_entries = []
-                for it, rep in entries:
-                    data = certificate.build_certificate_data(rep, it.drive, {**op, "asset_tag": tags.get(it.path, "")},
-                                                              demo=demo)
+                for drv, cert_drive, rep in entries:
+                    key = drv.path if drv is not None else rep.get("drive", {}).get("path", "")
+                    data = certificate.build_certificate_data(rep, cert_drive, {**op, "asset_tag": tags.get(key, "")},
+                                                              demo=demo or bool(rep.get("demo")))
                     record = certificate.canonical_json(data)
 
                     def files(stem: str, data=data, record=record):
@@ -1534,17 +1674,23 @@ class MainWindow(Gtk.ApplicationWindow):
                         return [(".pdf", certificate.render_pdf_bytes([(data, integ)], layout)), (".json", record)]
                     saved += certsave.write_files(folder, certificate.file_base(data), files, exts=(".pdf", ".json"))
                 if len(all_entries) > 1:
-                    stamp = br.started.strftime("%Y%m%dT%H%M%SZ")
-                    saved += certsave.write_files(folder, f"certificates_batch{br.number}_{stamp}",
+                    saved += certsave.write_files(folder, combined_name,
                                                   [(".pdf", certificate.render_pdf_bytes(all_entries, layout))])
-                GLib.idle_add(self._cert_done, saved, "")
+                vol = None
+                try:
+                    vol = volumes.volume_for_folder(volumes.list_volumes(self.vol_runner), folder)
+                except Exception:                       # noqa: BLE001
+                    pass
+                here = vol is not None and (vol.path not in ctx["before"] or vol.mounted_by_us)
+                GLib.idle_add(self._cert_done, saved, "", vol, here)
             except Exception as e:                      # noqa: BLE001
                 log.exception("saving certificates failed")
-                GLib.idle_add(self._cert_done, None, f"Saving failed: {e}")
+                GLib.idle_add(self._cert_done, None, f"Saving failed: {e}", None, False)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _cert_done(self, saved: Optional[List[Tuple[str, str]]], err: str) -> bool:
+    def _cert_done(self, saved: Optional[List[Tuple[str, str]]], err: str,
+                   vol: Optional["volumes.Volume"], mounted_here: bool) -> bool:
         self.last_cert_result = (saved, err)
         if err:
             self._message(err)
@@ -1552,9 +1698,13 @@ class MainWindow(Gtk.ApplicationWindow):
             return False
         lines = [f"{p}  (SHA-256 {h[:12]}…)" for p, h in saved]
         self._message(f"{len(saved)} file(s) saved and verified in {os.path.dirname(saved[0][0])}")
-        InfoDialog(self, "Certificates saved and verified",
-                   lines + ["Every file was read back after writing and matches what was written (SHA-256)."],
-                   "ok").present()
+        dlg = InfoDialog(self, "Certificates saved and verified",
+                         lines + ["Every file was read back after writing and matches what was written (SHA-256)."],
+                         "ok")
+        if vol is not None:
+            dlg.add_safely_remove(self, vol, mounted_here)
+        self.last_info_dialog = dlg
+        dlg.present()
         return False
 
 
@@ -1628,6 +1778,180 @@ class OperatorDialog(Gtk.Window):
         self.on_ok(op, tags)
 
 
+class VolumePicker(Gtk.Window):
+    """Fallback 'This PC' picker, used only when the desktop's file chooser portal is not reachable:
+    every volume of every drive; a click mounts it (udisksctl / mount) and saves into its top folder."""
+
+    def __init__(self, win: "MainWindow", on_pick: Callable[[str], None],
+                 on_closed: Optional[Callable[[], None]] = None):
+        super().__init__(title="This PC")
+        self.on_closed = on_closed
+        self.set_titlebar(close_only_headerbar("This PC – where should the certificates go?"))
+        self.set_modal(True)
+        self.set_transient_for(win)
+        self.set_default_size(660, 580)
+        self.win, self.on_pick = win, on_pick
+        self.rows: Dict[str, Gtk.ListBoxRow] = {}
+        self._sig = ""
+        self._busy = False
+        root = vbox(8)
+        pad(root, 14)
+        self.set_child(root)
+        root.append(label("Click a drive to open it; the certificates are saved in its top folder. Drives that "
+                          "cannot be used are greyed out with the reason.", "sub"))
+        sc = Gtk.ScrolledWindow(vexpand=True)
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.listbox.connect("row-activated", lambda _lb, row: self.open_volume(row.volume))
+        sc.set_child(self.listbox)
+        root.append(sc)
+        st = hbox(8)
+        self.spinner = Gtk.Spinner()
+        st.append(self.spinner)
+        self.status = label("Looking for drives…", "sub")
+        st.append(self.status)
+        root.append(st)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.set_halign(Gtk.Align.END)
+        cancel.connect("clicked", lambda *_: self.close())
+        root.append(cancel)
+        # mounts done elsewhere (Files app, terminal) show up without reopening anything
+        self._timer = GLib.timeout_add_seconds(3, lambda: (self.refresh(), True)[1])
+        self.connect("notify::is-active", lambda *_: self.is_active() and self.refresh())
+        self.connect("close-request", self._on_close)
+        self.refresh()
+
+    def _on_close(self, *_a) -> bool:
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = 0
+        if self.on_closed is not None:              # picked or cancelled: another save may open one again
+            self.on_closed()
+            self.on_closed = None
+        return False
+
+    def refresh(self) -> None:
+        if self._busy:
+            return
+        blocked = self.win._blocked_disks()
+        check = self.win._location_check()
+
+        def work() -> None:
+            try:
+                disks = volumes.list_volumes(self.win.vol_runner)
+                volumes.apply_blocked(disks, blocked, check_mounted=check)
+                err = ""
+            except Exception as e:                      # noqa: BLE001
+                disks, err = [], str(e)
+            GLib.idle_add(self._render, disks, err)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _render(self, disks: List["volumes.Disk"], err: str) -> bool:
+        if err:
+            self.status.set_text(f"Could not list drives: {err}")
+            return False
+        sig = repr([(d.path, [(v.path, v.mountpoints, v.usable, v.reason, v.fsavail) for v in d.volumes])
+                    for d in disks])
+        if sig == self._sig:
+            return False
+        self._sig = sig
+        row = self.listbox.get_row_at_index(0)
+        while row is not None:
+            self.listbox.remove(row)
+            row = self.listbox.get_row_at_index(0)
+        self.rows = {}
+        for d in disks:
+            if not d.volumes:
+                continue
+            head = Gtk.ListBoxRow(activatable=False, selectable=False)
+            head.volume = None
+            hb = hbox(8)
+            pad(hb, 6)
+            hb.append(label(f"{d.title}  ·  {human_size(d.size)}  ·  {d.transport_label}", "group-title", wrap=False))
+            head.set_child(hb)
+            self.listbox.append(head)
+            for v in d.volumes:
+                r = Gtk.ListBoxRow(activatable=v.usable)
+                r.volume = v
+                b = hbox(10)
+                pad(b, 8)
+                b.set_margin_start(22)
+                t = vbox(2)
+                t.set_hexpand(True)
+                t.append(label(f"{v.name}  ({v.path})", "row-title", wrap=False))
+                t.append(label(v.summary, "sub", wrap=False))
+                if v.reason:
+                    t.append(label(v.reason, "sub"))
+                b.append(t)
+                b.append(chip("MOUNTED" if v.mounted else "NOT MOUNTED", "chip-ok" if v.mounted else "chip-mute"))
+                r.set_child(b)
+                r.set_sensitive(v.usable)
+                if v.reason:
+                    r.set_tooltip_text(v.reason)
+                self.listbox.append(r)
+                self.rows[v.path] = r
+        if not self._busy:
+            self.status.set_text("Plug in a USB stick if it is not listed; it appears here by itself.")
+        return False
+
+    def open_volume(self, v: Optional["volumes.Volume"]) -> None:
+        if v is None or not v.usable or self._busy:
+            return
+        if v.mounted:
+            self._pick(v.mountpoint)
+            return
+        self._busy = True
+        self.spinner.start()
+        self.status.set_text(f"Opening {v.name}…")
+
+        def work() -> None:
+            res = volumes.mount(self.win.vol_runner, v, mnt_base=self.win.mnt_base)
+            GLib.idle_add(self._opened, v, res)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _opened(self, v: "volumes.Volume", res: "volumes.MountResult") -> bool:
+        self._busy = False
+        self.spinner.stop()
+        if not res.ok or res.readonly:
+            self.status.set_text(res.message)
+            self.status.add_css_class("text-bad")
+            self._sig = ""
+            self.refresh()
+            return False
+        self._pick(res.mountpoint)
+        return False
+
+    def _pick(self, folder: str) -> None:
+        self.close()
+        self.on_pick(folder)
+
+
+class ConfirmUnmount(Gtk.Window):
+    def __init__(self, parent: Gtk.Window, vol: "volumes.Volume", on_yes: Callable[[], None]):
+        super().__init__(title="Safely remove")
+        self.set_titlebar(close_only_headerbar("Safely remove"))
+        self.set_modal(True)
+        self.set_transient_for(parent)
+        root = vbox(10)
+        pad(root, 18)
+        self.set_child(root)
+        root.append(box_with("warn", "You mounted this elsewhere", [
+            f"{vol.name} ({vol.path}) was already open before the certificates were saved (in the Files app "
+            "or a terminal). Unmount it anyway? Programs that still use it may lose data."]))
+        b = hbox(8)
+        b.set_halign(Gtk.Align.END)
+        no = Gtk.Button(label="Cancel")
+        no.connect("clicked", lambda *_: self.close())
+        self.yes = Gtk.Button(label="Unmount")
+        self.yes.add_css_class("destructive-action")
+        self.yes.connect("clicked", lambda *_: (self.close(), on_yes()))
+        b.append(no)
+        b.append(self.yes)
+        root.append(b)
+        no.grab_focus()
+
+
 class InfoDialog(Gtk.Window):
     def __init__(self, parent: Gtk.Window, title: str, lines: List[str], kind: str = "ok"):
         super().__init__(title=title)
@@ -1642,10 +1966,50 @@ class InfoDialog(Gtk.Window):
         for ln in lines:
             b.append(label(ln, selectable=True))
         root.append(b)
+        self.extra = vbox(6)
+        root.append(self.extra)
         ok = Gtk.Button(label="OK")
         ok.set_halign(Gtk.Align.END)
         ok.connect("clicked", lambda *_: self.close())
         root.append(ok)
+        self.root_box = root
+        self.remove_btn: Optional[Gtk.Button] = None
+        self.remove_msg: Optional[Gtk.Label] = None
+
+    def add_safely_remove(self, win: "MainWindow", vol: "volumes.Volume", mounted_here: bool) -> None:
+        """'Safely remove drive': sync + unmount (+ power off a USB disk that was mounted for this save)."""
+        self.remove_btn = Gtk.Button(label=f"Safely remove {vol.name}")
+        self.remove_btn.set_halign(Gtk.Align.START)
+        self.remove_msg = label("", "sub")
+        self.mounted_here = mounted_here
+
+        def go() -> None:
+            self.remove_btn.set_sensitive(False)
+            self.remove_msg.set_text("Writing everything to the drive and unmounting\u2026")
+
+            def work() -> None:
+                res = volumes.safely_remove(win.vol_runner, vol, vol.mountpoint, mounted_here=mounted_here)
+                GLib.idle_add(done, res)
+            threading.Thread(target=work, daemon=True).start()
+
+        def done(res: "volumes.RemoveResult") -> bool:
+            self.remove_result = res
+            self.remove_msg.set_text(res.message + (" (the drive was switched off)" if res.powered_off else ""))
+            self.remove_msg.remove_css_class("sub")
+            self.remove_msg.add_css_class("text-ok" if res.ok else "text-bad")
+            if not res.ok:
+                self.remove_btn.set_sensitive(True)
+            return False
+
+        def clicked(*_a) -> None:
+            if mounted_here:
+                go()
+            else:
+                self.confirm = ConfirmUnmount(self, vol, go)
+                self.confirm.present()
+        self.remove_btn.connect("clicked", clicked)
+        self.extra.append(self.remove_btn)
+        self.extra.append(self.remove_msg)
 
 
 class BatchSection:

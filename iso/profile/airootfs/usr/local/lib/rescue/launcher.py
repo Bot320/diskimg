@@ -31,7 +31,8 @@ APPS = [
      "cmd": ["rescue-root-app", "gparted"], "needs": "gparted"},
     {"id": "drivesanitizer", "title": "DriveSanitizer", "icon": "drive-harddisk",
      "subtitle": "Securely erase a drive for good, and verify it. The stick you booted from is protected",
-     "cmd": ["rescue-root-app", "drivesanitizer"], "needs": "drivesanitizer"},
+     # --session: its certificate "Save" uses the Nautilus file chooser (mounts drives on a click)
+     "cmd": ["rescue-root-app", "--session", "drivesanitizer"], "needs": "drivesanitizer"},
     {"id": "files", "title": "Files", "icon": "org.gnome.Nautilus",
      "subtitle": "All drives of this computer: open, copy files, mount and unmount",
      "cmd": ["nautilus", "--new-window", "computer:///"], "needs": "nautilus"},

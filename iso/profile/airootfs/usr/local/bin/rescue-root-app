@@ -3,5 +3,16 @@
 # Start a graphical program as root inside the kiosk session (the live user has passwordless sudo).
 # Root may use the live user's Wayland socket; the environment says where it is. Settings stay in
 # memory so that root never creates files in the live user's runtime folder.
-exec sudo --preserve-env=WAYLAND_DISPLAY,XDG_RUNTIME_DIR,XKB_DEFAULT_LAYOUT,GDK_BACKEND,GSK_RENDERER -- \
-    env GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 "$@"
+#
+#   rescue-root-app [--session] PROGRAM [ARGS...]
+#
+# --session also passes on where the live user's D-Bus session is. Root itself cannot use the file
+# chooser portal (xdg-desktop-portal refuses root callers), so a program started this way runs its
+# file chooser as the live user through the portal: the Nautilus chooser with "Other Locations",
+# which mounts drives on a click. DriveSanitizer uses it to save erase certificates on a USB stick.
+keep=WAYLAND_DISPLAY,XDG_RUNTIME_DIR,XKB_DEFAULT_LAYOUT,GDK_BACKEND,GSK_RENDERER
+if [ "${1:-}" = "--session" ]; then
+    shift
+    keep="$keep,DBUS_SESSION_BUS_ADDRESS,XDG_CURRENT_DESKTOP,XDG_SESSION_TYPE"
+fi
+exec sudo --preserve-env="$keep" -- env GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 "$@"

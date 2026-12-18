@@ -211,8 +211,11 @@ def build_certificate_data(report: Optional[dict], drive: Optional[Drive] = None
     watermark = ("DEMO – NOT A VALID CERTIFICATE" if demo else "DRY RUN – NOT A VALID CERTIFICATE") if dry else ""
     sector = int(dinfo.get("logical_sector_bytes") or 0)
     erased_by = ""
-    rd = (report.get("drive") or {}).get("path", "")
-    if drive is not None and rd and rd != drive.path:
+    rd = report.get("covered_by") or ""
+    if not rd:
+        p = (report.get("drive") or {}).get("path", "")
+        rd = p if drive is not None and p and p != drive.path else ""
+    if rd:
         erased_by = f"erased by the command started for {rd} (it erases every listed device)"
     cid = certificate_id(report, {**dinfo, "kname": dinfo.get("kname") or (drive.kname if drive else "")})
     data = {

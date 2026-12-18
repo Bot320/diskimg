@@ -191,7 +191,84 @@ def build() -> Tuple[Env, MockRunner, str]:
     r.add("hdparm -I", "", rc=5, err="HDIO_DRIVE_CMD failed")        # USB bridges: no ATA passthrough
     r.add("sg_opcodes", "", rc=2, err="invalid opcode")
     env = Env(root=tmp, runner=r, own_paths=[])
+    _add_volume_fakes(env, r)
     return env, r, tmp
+
+
+# -- 'This PC' picker in demo mode: a fake USB stick that "mounts" into the demo's temp folder ----------
+_DEMO_MOUNTS: dict = {}          # env.root -> {device: mount point}
+
+
+def media_root(env: Env) -> str:
+    return os.path.join(env.root, "demo-media")
+
+
+def is_demo_media(env: Env, folder: str) -> bool:
+    root = os.path.realpath(media_root(env))
+    return os.path.realpath(folder).startswith(root + "/")
+
+
+def demo_mountinfo(env: Env) -> str:
+    lines = ["22 1 0:21 / / rw - overlay airootfs rw"]
+    for i, (dev, mp) in enumerate(sorted(_DEMO_MOUNTS.get(env.root, {}).items())):
+        lines.append(f"{90 + i} 22 8:{81 + i} / {mp} rw,relatime - vfat {dev} rw")
+    return "\n".join(lines) + "\n"
+
+
+def _volume_lsblk(env: Env) -> str:
+    m = _DEMO_MOUNTS.get(env.root, {})
+
+    def mp(dev, default=None):
+        return [m[dev]] if dev in m else ([default] if default else [])
+    devs = [
+        {"name": "/dev/nvme0n1", "kname": "/dev/nvme0n1", "path": "/dev/nvme0n1", "type": "disk", "size": 2000 * GB,
+         "model": "Samsung SSD 990 PRO 2TB", "tran": "nvme", "rm": False, "ro": False, "mountpoints": [None],
+         "children": [{"name": "/dev/nvme0n1p1", "kname": "/dev/nvme0n1p1", "path": "/dev/nvme0n1p1",
+                       "type": "part", "fstype": "ntfs", "label": "Games", "size": 2000 * GB,
+                       "mountpoints": ["/mnt/games"], "fsavail": 300 * GB}]},
+        {"name": "/dev/sdc", "kname": "/dev/sdc", "path": "/dev/sdc", "type": "disk", "size": 32 * GB,
+         "model": "Ultra Fit", "vendor": "SanDisk", "tran": "usb", "rm": True, "ro": False, "mountpoints": [None],
+         "children": [{"name": "/dev/sdc1", "kname": "/dev/sdc1", "path": "/dev/sdc1", "type": "part",
+                       "fstype": "vfat", "label": "LIVE-ISO", "size": 32 * GB, "mountpoints": ["/run/live/medium"]}]},
+        {"name": "/dev/sdf", "kname": "/dev/sdf", "path": "/dev/sdf", "type": "disk", "size": 16 * GB,
+         "model": "DataTraveler", "vendor": "Kingston", "tran": "usb", "rm": True, "ro": False, "mountpoints": [None],
+         "children": [{"name": "/dev/sdf1", "kname": "/dev/sdf1", "path": "/dev/sdf1", "type": "part",
+                       "fstype": "vfat", "label": "DEMO-STICK", "size": 16 * GB, "mountpoints": mp("/dev/sdf1"),
+                       "fsavail": 15 * GB if "/dev/sdf1" in m else None}]},
+        {"name": "/dev/sdg", "kname": "/dev/sdg", "path": "/dev/sdg", "type": "disk", "size": 64 * GB,
+         "model": "Extreme", "vendor": "SanDisk", "tran": "usb", "rm": True, "ro": False, "mountpoints": [None],
+         "children": [{"name": "/dev/sdg1", "kname": "/dev/sdg1", "path": "/dev/sdg1", "type": "part",
+                       "fstype": "crypto_LUKS", "size": 64 * GB, "mountpoints": [None]}]},
+    ]
+    return json.dumps({"blockdevices": devs})
+
+
+def _add_volume_fakes(env: Env, r: MockRunner) -> None:
+    from . import volumes
+    os.makedirs(media_root(env), exist_ok=True)
+    mounts = _DEMO_MOUNTS.setdefault(env.root, {})
+
+    def mount(argv):
+        dev = argv[3]
+        label = {"/dev/sdf1": "DEMO-STICK"}.get(dev)
+        if label is None:
+            return CmdResult(argv, 1, "", f"Error mounting {dev}: demo: this volume cannot be opened")
+        target = os.path.join(media_root(env), label)
+        os.makedirs(target, exist_ok=True)
+        mounts[dev] = target
+        return CmdResult(argv, 0, f"Mounted {dev} at {target}\n", "")
+
+    def unmount(argv):
+        mounts.pop(argv[3], None)
+        return CmdResult(argv, 0, f"Unmounted {argv[3]}.\n", "")
+    # inserted first: the volume listing uses other lsblk columns than drive discovery
+    r.table.insert(0, ("lsblk -J -b -p -o " + volumes.LSBLK_COLS,
+                       lambda argv: CmdResult(argv, 0, _volume_lsblk(env), "")))
+    r.add_fn("udisksctl mount -b", mount)
+    r.add_fn("udisksctl unmount -b", unmount)
+    r.add("udisksctl power-off", "")
+    r.add("findmnt -n -o OPTIONS", "rw,relatime\n")
+    r.add("sync", "")
 
 
 _WIPE_LOCK = threading.Lock()
@@ -273,5 +350,6 @@ class DemoJob(Job):
     def build_report(self, fps, verdicts):
         rep = super().build_report(fps, verdicts)
         rep["dry_run"] = True
+        rep["demo"] = True
         rep["headline"] = "DEMO: nothing was erased"
         return rep

@@ -28,6 +28,17 @@ ProgressFn = Callable[[str, Optional[float], str], None]   # (stage, fraction|No
 # lock: the second job then sees the system *after* the first one released shared mounts, dm and md
 # devices, instead of racing it (e.g. stopping an array that is already being stopped).
 PREPARE_LOCK = threading.Lock()
+# Version of the JSON report layout. The app reloads reports of this schema after a restart and
+# rebuilds certificates from them, so the report must stay self-contained.
+REPORT_SCHEMA = "drivesanitizer-report/1"
+
+
+def drive_info(d: Drive) -> dict:
+    """Everything about a drive's identity a report / certificate needs (no live objects)."""
+    return {"path": d.path, "kname": d.kname, "model": d.model, "vendor": d.vendor, "serial": d.serial,
+            "wwn": d.wwn, "size_bytes": d.size, "transport": d.transport, "kind": d.kind_label,
+            "rotational": d.rotational, "removable": d.removable, "logical_sector_bytes": d.logical_sector,
+            "firmware": str(d.info.get("ata_firmware") or d.info.get("nvme_firmware") or "")}
 _REPORT_NAME_LOCK = threading.Lock()
 
 
@@ -462,17 +473,11 @@ class Job:
             level = _worst([v.level for _, v, _ in verdicts]) if verdicts else "inconclusive"
             headline = next((v.headline for _, v, _ in verdicts if v.level == level), "Verification incomplete")
         return {
-            "tool": "DriveSanitizer", "version": __version__,
+            "schema": REPORT_SCHEMA, "tool": "DriveSanitizer", "version": __version__,
             "started_utc": self.started.isoformat(timespec="seconds"),
             "finished_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "level": level, "headline": headline,
-            "drive": {"path": self.drive.path, "kname": self.drive.kname, "model": self.drive.model,
-                      "vendor": self.drive.vendor, "serial": self.drive.serial,
-                      "wwn": self.drive.wwn, "size_bytes": self.drive.size, "transport": self.drive.transport,
-                      "kind": self.drive.kind_label, "rotational": self.drive.rotational,
-                      "removable": self.drive.removable, "logical_sector_bytes": self.drive.logical_sector,
-                      "firmware": str(self.drive.info.get("ata_firmware") or self.drive.info.get("nvme_firmware")
-                                      or "")},
+            "drive": drive_info(self.drive),
             "method": self.method.to_json(), "options": vars(self.options),
             "evidence": {"drive_reported_success": self.evidence_ok, "text": self.evidence_text},
             "verification": [{"device": p, "verdict": v.to_json(), "wipefs": self.wipefs.get(p, ""),

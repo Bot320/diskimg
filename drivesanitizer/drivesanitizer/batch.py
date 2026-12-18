@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Set, Tuple, Type
 
 from . import __version__, erased_registry, verify
-from .eraser import EraseError, Job, Options, save_report
+from .eraser import EraseError, Job, Options, _safe_name, drive_info, render_text_report, save_report
 from .model import Drive, Method, human_size
 from .protect import Env
 from .util import Runner
@@ -228,6 +228,7 @@ class BatchRunner:
         self._threads: List[threading.Thread] = []
         self._done = threading.Event()
         self.started_flag = False
+        self.covered_reports: Dict[str, dict] = {}     # covered drive -> its own report (written at the end)
         self.number = 0                   # set by JobManager
         self._claimed: Dict[str, str] = {}    # device path -> owner job path (in the global registry)
         for it in runs:
@@ -402,6 +403,10 @@ class BatchRunner:
         self.finished_at = datetime.now(timezone.utc)
         self._release()
         try:
+            self._write_covered_reports()
+        except Exception:                               # noqa: BLE001
+            log.exception("could not write the reports of covered drives")
+        try:
             remember_erased(self)
         except Exception:                               # noqa: BLE001
             log.exception("could not update the erased-drives list")
@@ -431,7 +436,30 @@ class BatchRunner:
             return JobResult(it.path, NOT_RUN, error=it.note)
         if owner.report is None:
             return JobResult(it.path, owner.status, error=f"{it.covered_by}: {owner.error}")
-        return JobResult(it.path, OK, report=device_view(owner.report, it.path))
+        rep = self.covered_reports.get(it.path) or covered_report(owner.report, it)
+        return JobResult(it.path, OK, report=rep)
+
+    def _write_covered_reports(self) -> None:
+        """A drive erased by another drive's command (NVMe namespace) gets a report file of its own,
+        with its own identity, so its certificate can be rebuilt after an app restart."""
+        for it in self.plan.covered:
+            owner = self.results.get(it.covered_by)
+            if owner is None or owner.report is None:
+                continue
+            rep = covered_report(owner.report, it)
+            started = rep.get("started_utc", "").replace("-", "").replace(":", "")[:15] + "Z"
+            name = _safe_name("_".join(x for x in (started, it.drive.kname, it.drive.serial) if x))
+            rep["report_file"] = save_report(name, rep, render_text_report(rep), self.report_dir)
+            self.covered_reports[it.path] = rep
+
+
+def covered_report(owner_rep: dict, it: "BatchItem") -> dict:
+    """The owner job's report as it applies to a drive its command also erased."""
+    rep = dict(device_view(owner_rep, it.path))
+    rep["drive"] = drive_info(it.drive)
+    rep["covered_by"] = it.covered_by
+    rep["report_file"] = ""
+    return rep
 
 
 def device_view(rep: dict, path: str) -> dict:

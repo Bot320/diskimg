@@ -45,6 +45,7 @@ class Entry:
     report_file: str
     demo: bool = False
     strict_path: bool = False   # keyed by path: only valid while the path still matches
+    earlier_run: bool = False   # restored from a saved report of an earlier run of the app (same boot)
 
     @property
     def verified(self) -> bool:
@@ -84,7 +85,7 @@ def generation() -> int:
 
 
 def record(d: Drive, report: dict, method: Union[Method, str, None] = None,
-           when: Optional[datetime] = None, demo: bool = False) -> Optional[Entry]:
+           when: Optional[datetime] = None, demo: bool = False, earlier_run: bool = False) -> Optional[Entry]:
     """Remember a successful erase. Returns the entry, or None if this report does not qualify
     (failed / inconclusive / anything but proven-empty, verified, unverified; or a dry run,
     unless ``demo`` is set: demo reports are dry runs too and are recorded marked as demo)."""
@@ -104,7 +105,8 @@ def record(d: Drive, report: dict, method: Union[Method, str, None] = None,
     e = Entry(key=key, path=d.path, model=d.model, size=d.size,
               when_utc=(when or datetime.now(timezone.utc)).astimezone(timezone.utc),
               method_label=mlabel, level=level, headline=report.get("headline", ""),
-              report_file=report.get("report_file", ""), demo=demo, strict_path=key.startswith("path:"))
+              report_file=report.get("report_file", ""), demo=demo, strict_path=key.startswith("path:"),
+              earlier_run=earlier_run)
     with _LOCK:
         _ENTRIES[key] = e
         _SESSION[key] = e

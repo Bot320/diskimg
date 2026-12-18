@@ -155,13 +155,45 @@ lines.
 witness, note) are typed into a small dialog, remembered in RAM for the session only, and printed as
 typed: the tool does not verify them.
 
+**Choosing the folder.** *Save certificate...* opens the desktop's file chooser; on the rescue ISO that
+is the Nautilus chooser: *This PC* / the sidebar list every drive, including ones that are not mounted,
+and a click mounts it (as the live user, under `/run/media/live/<label>`). DriveSanitizer runs as root
+and xdg-desktop-portal refuses root callers, so the chooser is requested by a small helper
+(`portal_pick.py`) that runs as the desktop user; the start menu passes the session to the app with
+`rescue-root-app --session`. Mounts done meanwhile in the Files app or a terminal simply appear.
+Without a desktop session / portal (app started some other way, other desktops without a portal) the
+app shows its own **This PC** picker instead: every volume of every drive grouped by disk, mounted or
+not; a click mounts it (`udisksctl mount`, else `mount` into `/mnt/<label>`) and saves into its top
+folder. Encrypted, swap, CD/DVD-image and unformatted volumes, write-protected devices and drives that
+must not be used are listed greyed out with the reason; an NTFS volume left "dirty" by Windows
+hibernation / Fast Startup is reported with the mount error (it is never mounted read-write by force).
+
+After saving, **Safely remove <drive>** writes everything out (`sync`), unmounts the volume
+(`udisksctl unmount`, else `umount`) and switches a USB drive off if it was mounted for this save; for a
+volume that was already open before, it asks first ("You mounted this elsewhere"). Then: "You can
+remove it now".
+
 **Where it can be saved:** only on a real, writable drive mounted under `/run/media`, `/media` or `/mnt`
-(or right at `/mnt` / `/media`; plug in a USB stick and open it once in the Files app). Refused: everything of the running system (on
+(or right at `/mnt` / `/media`). Refused: everything of the running system (on
 the rescue system `/`, `/tmp`, `/home`, `/root`, `/run`... are RAM and vanish at power-off), RAM/overlay
 filesystems, read-only mounts, network shares, and any drive that is being erased, was erased in this
 session, or is the protected boot medium. Files are written via a temp file + fsync + rename, never
 overwrite anything (`-2`, `-3`... suffixes), and are read back and compared by SHA-256; the app shows
 the final paths.
+
+**After closing and reopening the app.** Every finished erase writes its report
+(`<time>_<device>_<serial>.json` + `.txt`, schema `drivesanitizer-report/1`) to the report folder; on
+the rescue ISO that is `/var/log/drivesanitizer` (RAM: it survives closing the app, not a reboot). At
+start (and with *Reload*) the Jobs page lists these under **Earlier erases (from saved reports)**,
+newest first, with *Save certificate...* per drive and *Save selected certificates...*; the certificate
+is rebuilt from the report alone and is identical in content to one saved before the restart. A drive
+erased by another drive's command (NVMe namespaces) gets a report of its own for this. Batch summaries,
+dry-run reports (demo reports outside demo mode) and unreadable or unknown files are skipped. The
+session's "erased" info is restored from those reports too (marked "from an earlier run of this app"),
+only for real successful erases of drives with a WWN or serial, and dropped as usual when the drive
+has partitions again; a later failed erase of the same drive cancels it. Job cards, running jobs and
+the operator details are not restored: those, the erased info and the list of earlier erases live in
+the app's memory only.
 
 **What the hash proves:** the certificate prints the SHA-256 of the JSON record saved next to it
 (`sha256sum certificate_DS-....json`). A matching hash shows the record is unchanged since it was saved.
@@ -225,6 +257,9 @@ verification runs against real image files.
 itself when that or PyGObject is missing); run it on its own with `python3 tests/test_gui_batch.py -v`.
 `tests/test_certificate.py` covers certificate data, PDF output (checked with `pdftotext` when installed),
 the save-location rules and the no-overwrite / read-back writer.
+`tests/test_volumes_reports.py` covers the This PC volume list (lsblk parsing, mount / unmount commands,
+NTFS / read-only messages, all against a fake runner: nothing is mounted), the portal helper command,
+and reports that survive an app restart (identical certificates).
 
 ## What has and has not been verified
 
@@ -253,8 +288,11 @@ the save-location rules and the no-overwrite / read-back writer.
 - batch erase on real hardware: several real erase commands at the same time, the serialized release of
   shared mounts / md / dm across jobs (and against the list refresh), and two namespaces of one NVMe
   controller in one batch
-- saving a certificate onto a real USB stick on the rescue ISO (the folder chooser and the location rules
-  were only tried in Broadway and against fake / this laptop's mount tables)
+- saving a certificate on the rescue ISO was tried in a VM (2026-12-18 ISO with the new rescue-root-app
+  and code copied in): Nautilus chooser opened from DriveSanitizer, an unmounted ext4 virtual disk was
+  listed, mounted on a click, the certificate was written and verified, and *Safely remove* unmounted it.
+  Not tried: a real USB stick, an NTFS volume left dirty by Windows, power-off of a real USB drive,
+  and the built-in This PC picker against real udisks
 - the exact *shape* of `nvme sanitize-log -o json` (flat int vs. nested object vs. wrapped under the device
   name). The parser accepts all of those plus the plain-text output, and reports "unknown" (never success)
   if none match, but it has not seen a real drive's output

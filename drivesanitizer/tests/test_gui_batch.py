@@ -36,6 +36,49 @@ def _start_broadway():
     return proc, n
 
 
+def _ago(seconds):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
+def _earlier_report(**kw):
+    # finished in this boot (an "earlier run of the app"), so its erased info is restored too
+    rep = {"schema": "drivesanitizer-report/1", "tool": "DriveSanitizer", "version": "0.3.1",
+           "started_utc": _ago(400), "finished_utc": _ago(300),
+           "level": "verified", "headline": "Verified: no old data found",
+           "drive": {"path": "/dev/sdx", "kname": "sdx", "model": "Earlier Disk 500", "vendor": "", "serial": "EARLY123",
+                     "wwn": "", "size_bytes": 500 * 10 ** 9, "transport": "sata", "kind": "SATA SSD",
+                     "rotational": False, "removable": False, "logical_sector_bytes": 512, "firmware": "E1"},
+           "method": {"id": "ata-sanitize-crypto", "label": "Sanitize: Crypto Scramble", "kind": "ata-sanitize",
+                      "params": {}, "est_seconds": 30, "affects": ["/dev/sdx"], "purge": True},
+           "options": {"verify": True, "zero_fill": False, "thorough": False},
+           "evidence": {"drive_reported_success": True, "text": "Drive reports: done."},
+           "verification": [], "commands": [], "warnings": [], "caveats": ["Read-back covers addressable sectors."],
+           "dry_run": False, "host": {"hostname": "earlier"}}
+    rep.update(kw)
+    return rep
+
+
+def _write_earlier_reports(d):
+    import json as _j
+    files = {}
+    for name, rep in (("good", _earlier_report()),
+                      ("demo", _earlier_report(dry_run=True, demo=True, finished_utc=_ago(200),
+                                               drive=dict(_earlier_report()["drive"], serial="DEMO777"))),
+                      ("dryrun", _earlier_report(dry_run=True, finished_utc=_ago(100))),
+                      ("oldschema", _earlier_report(schema="something-else/9"))):
+        p = os.path.join(d, f"20261218T0700{len(files):02d}Z_sdx_{name}.json")
+        with open(p, "w") as f:
+            _j.dump(rep, f)
+        files[name] = p
+    for name, text in (("malformed", "{not json"), ("batch", "{}")):
+        p = os.path.join(d, ("batch_20261218T070000Z" if name == "batch" else "20261218T070099Z_bad") + ".json")
+        with open(p, "w") as f:
+            f.write(text)
+        files[name] = p
+    return files
+
+
 @unittest.skipUnless(BROADWAYD and HAVE_GI, "gtk4-broadwayd or PyGObject not available")
 class GuiBatchDemo(unittest.TestCase):
     @classmethod
@@ -47,6 +90,12 @@ class GuiBatchDemo(unittest.TestCase):
         # must be set before Gtk is imported (drivesanitizer.gui imports it)
         os.environ.update(GDK_BACKEND="broadway", BROADWAY_DISPLAY=f":{n}")
         cls.reports = tempfile.mkdtemp(prefix="ds-gui-reports-")
+        cls.earlier_files = _write_earlier_reports(cls.reports)    # "saved by an earlier run of the app"
+        for k, v in (("DRIVESANITIZER_NO_PORTAL", "1"),              # never open the desktop's chooser
+                     ("DRIVESANITIZER_REPORT_DIR", cls.reports)):    # the report folder, as on the ISO
+            cls.addClassCleanup(os.environ.__setitem__, k, os.environ[k]) if k in os.environ else \
+                cls.addClassCleanup(os.environ.pop, k, None)
+            os.environ[k] = v
         import gi
         gi.require_version("Gtk", "4.0")
         from gi.repository import Gio, GLib, Gtk
@@ -57,7 +106,7 @@ class GuiBatchDemo(unittest.TestCase):
         cls.addClassCleanup(setattr, demo.DemoJob, "pace", 1.0)
         cls.Gtk, cls.GLib, cls.gui = Gtk, GLib, gui
         cls.env, cls.runner, cls.tmp = demo.build()
-        cls.app = gui.App(cls.env, cls.runner, demo=True, dry_run=False, report_dir=cls.reports,
+        cls.app = gui.App(cls.env, cls.runner, demo=True, dry_run=False, report_dir=None,
                           application_id=f"org.drivesanitizer.Test{os.getpid()}",
                           flags=Gio.ApplicationFlags.NON_UNIQUE)
         cls.app.register(None)
@@ -325,8 +374,8 @@ class GuiBatchDemo(unittest.TestCase):
         self.assertIsNotNone(sec.save_all_btn)
         target = tempfile.mkdtemp(prefix="ds-gui-certs-")
         self.addCleanup(shutil.rmtree, target, True)
-        folder_requests = []
-        w._ask_folder = lambda cb: (folder_requests.append(cb), cb(target))
+        w._choose_folder = lambda cb: cb(target, {"before": set()})       # instead of the file chooser
+        self.addCleanup(delattr, w, "_choose_folder")
 
         # 1) the REAL location check refuses a temp folder (it is not a drive under /run/media etc.)
         card.save_btn.emit("clicked")
@@ -393,6 +442,102 @@ class GuiBatchDemo(unittest.TestCase):
         self.assertEqual(len(names), 5, names)
         self.assertTrue(any(n.startswith("certificates_batch") for n in names))
         self.assertTrue(any(n.endswith("-2.pdf") for n in names), "sda saved again: no overwrite, -2 suffix")
+        for dl in self.dialogs(self.gui.InfoDialog):
+            dl.close()
+
+    def test_3c_fallback_this_pc_picker_mount_save_and_safely_remove(self):
+        """Without a file chooser portal (here: Broadway) the built-in 'This PC' picker is used."""
+        from drivesanitizer import certificate
+        if certificate.available():
+            self.skipTest(certificate.available())
+        w = self.win
+        b1 = w.manager.batches[0]
+        card = w.cards[(b1.number, "/dev/nvme0n1")]
+        card.save_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: self.dialogs(self.gui.OperatorDialog), 3))
+        self.dialogs(self.gui.OperatorDialog)[0].ok_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: self.dialogs(self.gui.VolumePicker), 3), "the fallback picker opens")
+        pk = self.dialogs(self.gui.VolumePicker)[0]
+        self.assertEqual(pk.get_titlebar().get_decoration_layout(), ":close")
+        self.assertTrue(self.wait(lambda: "/dev/sdf1" in pk.rows, 5))
+        stick, luks, live = pk.rows["/dev/sdf1"], pk.rows["/dev/sdg1"], pk.rows["/dev/sdc1"]
+        self.assertTrue(stick.get_sensitive())
+        self.assertIn("NOT MOUNTED", self.texts_of(stick))
+        self.assertIn("DEMO-STICK", self.texts_of(stick))
+        self.assertFalse(luks.get_sensitive())
+        self.assertIn("Encrypted", self.texts_of(luks))
+        self.assertFalse(live.get_sensitive(), "the protected boot stick cannot be chosen")
+        self.assertIn("protected", self.texts_of(live))
+        mark = len(self.runner.calls)
+        w.last_cert_result = None
+        pk.listbox.emit("row-activated", stick)                        # click: mounts (fake udisksctl) + saves
+        self.assertTrue(self.wait(lambda: w.last_cert_result is not None, 20))
+        calls = [" ".join(a) for a, _d in self.runner.calls[mark:]]
+        self.assertTrue(any(c.startswith("udisksctl mount -b /dev/sdf1") for c in calls), calls)
+        saved, err = w.last_cert_result
+        self.assertEqual(err, "")
+        self.assertTrue(all("/demo-media/DEMO-STICK/" in p for p, _h in saved), saved)
+        dlg = w.last_info_dialog
+        self.assertTrue(self.wait(lambda: dlg.get_visible(), 3))
+        self.assertIsNotNone(dlg.remove_btn)
+        self.assertTrue(dlg.mounted_here, "mounted for this save: no extra question")
+        dlg.remove_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: getattr(dlg, "remove_result", None) is not None, 10))
+        self.assertTrue(dlg.remove_result.ok)
+        self.assertIn("You can remove DEMO-STICK now", dlg.remove_msg.get_text())
+        calls = [" ".join(a) for a, _d in self.runner.calls[mark:]]
+        self.assertTrue(any(c.startswith("udisksctl unmount -b /dev/sdf1") for c in calls))
+        self.assertTrue(any(c.startswith("udisksctl power-off -b /dev/sdf") for c in calls), "USB stick switched off")
+        dlg.close()
+        self.assertFalse(w._choosing, "after the picker closed, the next save may open a chooser again")
+
+    def test_3d_earlier_erases_from_saved_reports(self):
+        from drivesanitizer import certificate, erased_registry
+        from drivesanitizer.model import Drive
+        w = self.win
+        self.assertTrue(self.wait(lambda: not w.earlier_loading, 10))
+        files = {os.path.realpath(sr.file) for sr in w.earlier}
+        ef = {k: os.path.realpath(v) for k, v in self.earlier_files.items()}
+        self.assertIn(ef["good"], files)
+        self.assertIn(ef["demo"], files, "demo reports are listed in demo mode")
+        for bad in ("dryrun", "oldschema", "malformed", "batch"):
+            self.assertNotIn(ef[bad], files, bad)
+        self.assertIn("Earlier erases (from saved reports)", w.earlier_exp.get_label())
+        self.assertIn(self.earlier_files["good"], w.earlier_rows)
+        self.assertIn("Earlier Disk 500", self.texts_of(w.earlier_rows[self.earlier_files["good"]]))
+        # live results of this session are not listed again
+        live_files = {os.path.realpath(p) for p in w.session_report_files}
+        w.earlier_reload_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: not w.earlier_loading, 10))
+        self.assertFalse(live_files & {os.path.realpath(sr.file[:-5] + ".txt") for sr in w.earlier})
+        # the erased info of the real (non dry-run) report was restored, marked as from an earlier run
+        e = erased_registry.was_erased(Drive(kname="sdx", path="/dev/sdx", model="Earlier Disk 500",
+                                             serial="EARLY123", size=500 * 10 ** 9))
+        self.assertIsNotNone(e)
+        self.assertTrue(e.earlier_run)
+        self.assertIsNone(erased_registry.was_erased(Drive(kname="sdx", path="/dev/sdx", model="Earlier Disk 500",
+                                                            serial="DEMO777", size=500 * 10 ** 9)))
+        if certificate.available():
+            return
+        target = tempfile.mkdtemp(prefix="ds-gui-earlier-")
+        self.addCleanup(shutil.rmtree, target, True)
+        w._choose_folder = lambda cb: cb(target, {"before": set()})
+        self.addCleanup(delattr, w, "_choose_folder")
+        w.cert_location_check = lambda f: None
+        self.addCleanup(setattr, w, "cert_location_check", None)
+        w.earlier_checks[self.earlier_files["good"]].set_active(True)
+        w.earlier_checks[self.earlier_files["demo"]].set_active(True)
+        w.earlier_save_btn.emit("clicked")
+        self.assertTrue(self.wait(lambda: self.dialogs(self.gui.OperatorDialog), 3),
+                        f"choosing={w._choosing} msg={w.p_msg.get_text()!r}")
+        self.dialogs(self.gui.OperatorDialog)[0].ok_btn.emit("clicked")
+        w.last_cert_result = None
+        self.assertTrue(self.wait(lambda: w.last_cert_result is not None, 20))
+        saved, err = w.last_cert_result
+        self.assertEqual(err, "")
+        names = sorted(os.path.basename(p) for p, _h in saved)
+        self.assertEqual(len(names), 5, names)                 # 2 x (pdf + json) + combined pdf
+        self.assertTrue(any(n.startswith("certificates_earlier_") for n in names))
         for dl in self.dialogs(self.gui.InfoDialog):
             dl.close()
 
