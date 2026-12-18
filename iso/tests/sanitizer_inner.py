@@ -65,4 +65,12 @@ rep = eraser.Job(cur, sw, eraser.Options(verify=True), env, runner, report_dir="
 check(rep["level"] == "proven-empty", f"software overwrite verified: {rep['level']} - {rep['headline']}")
 data = sh("sh", "-c", "head -c 67108864 /dev/vdb | tr -d '\\0' | wc -c").stdout.strip()
 check(data == "0", f"vdb is all zeros ({data} non-zero bytes)")
+from drivesanitizer import certificate as C  # noqa: E402
+from drivesanitizer.certificate_layout import default_layout  # noqa: E402
+
+check(C.available() == "", f"certificate support available: {C.available() or 'yes'}")
+data = C.build_certificate_data(rep, cur, operator={"name": "VM Test"})
+n = C.render_pdf(data, default_layout(), "/tmp/ds-cert.pdf")
+raw = open("/tmp/ds-cert.pdf", "rb").read()
+check(raw.startswith(b"%PDF") and n >= 1 and len(raw) > 5000, f"certificate PDF rendered: {n} page(s), {len(raw)} bytes")
 say("VM TEST " + ("PASSED" if ok_all else "FAILED"))
